@@ -18,7 +18,7 @@ final class Engine: ObservableObject {
     @Published var enabled: Bool {
         didSet {
             UserDefaults.standard.set(enabled, forKey: "enabled")
-            bypass.pointee = enabled ? 0 : 1
+            sc_flag_store(bypass, enabled ? 0 : 1)
         }
     }
     @Published var noiseSuppression: Bool {
@@ -34,16 +34,17 @@ final class Engine: ObservableObject {
 
     /// 経路を決める材料。変わったときだけ作り直す（自分が作った集約デバイスの通知で回り続けない）。
     private struct Inputs: Equatable {
-        var bridge, virtualMic, mic: AudioObjectID?
+        var bridge, virtualMic, mic, output: AudioObjectID?
         var reading = false, authorized = false, ns = false
         var micRate: Double?
         var micStreams = 0
         var outputUID: String?
+        var outputRate: Double?
         var replayers: [AudioObjectID] = []
     }
 
     private let control = DispatchQueue(label: "app.silentcat.control")
-    // IO スレッドが読む。UI スレッドは値を書くだけ
+    // IO スレッドが読む。UI スレッドは値を書くだけ（sc_flag_store / sc_flag_load で受け渡す）
     private let bypass = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
 
     // ここから下は control の上でだけ触る
@@ -51,9 +52,12 @@ final class Engine: ObservableObject {
     private var last: Inputs?
     private var pending: DispatchWorkItem?
     private var forceNext = false
+    private var retry: DispatchWorkItem?
+    private var serverRestarted = false
     private var watches: [() -> Void] = []
     private var virtualMicWatch: (id: AudioObjectID, remove: () -> Void)?
     private var micWatch: (id: AudioObjectID, remove: () -> Void)?
+    private var outputWatch: (id: AudioObjectID, remove: () -> Void)?
     private var wakeObserver: NSObjectProtocol?
 
     private var dsp: OpaquePointer?
@@ -75,6 +79,15 @@ final class Engine: ObservableObject {
                              kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList] {
                 self.watches.append(HAL.listen(HAL.system, selector, on: self.control) { self.schedule() })
             }
+            // coreaudiod が再起動すると、tap・集約デバイス・デバイスごとのリスナーは全部無効になる。
+            // デバイスの番号が前と同じでも、リスナーを付け直して作り直す
+            self.watches.append(HAL.listen(HAL.system, kAudioHardwarePropertyServiceRestarted, on: self.control) {
+                self.virtualMicWatch = nil
+                self.micWatch = nil
+                self.outputWatch = nil
+                self.serverRestarted = true
+                self.schedule(force: true)
+            })
             self.evaluate()
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -88,11 +101,13 @@ final class Engine: ObservableObject {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         control.sync {
             pending?.cancel()
+            retry?.cancel()
             teardown()
-            (watches + [virtualMicWatch?.remove, micWatch?.remove].compactMap { $0 }).forEach { $0() }
+            (watches + [virtualMicWatch?.remove, micWatch?.remove, outputWatch?.remove].compactMap { $0 }).forEach { $0() }
             watches = []
             virtualMicWatch = nil
             micWatch = nil
+            outputWatch = nil
         }
     }
 
@@ -128,7 +143,9 @@ final class Engine: ObservableObject {
         i.mic = candidate ?? HAL.builtInInput()
         i.micRate = i.mic.flatMap(HAL.sampleRate)
         i.micStreams = i.mic.map { HAL.streamCount($0, input: true) } ?? 0
-        i.outputUID = HAL.defaultDevice(input: false).flatMap(HAL.uid)
+        i.output = HAL.defaultDevice(input: false)
+        i.outputUID = i.output.flatMap(HAL.uid)
+        i.outputRate = i.output.flatMap(HAL.sampleRate)
         i.replayers = Self.replayerBundleIDs.flatMap(HAL.processObjects)
         return i
     }
@@ -137,14 +154,23 @@ final class Engine: ObservableObject {
         let want = readInputs()
         watch(&virtualMicWatch, want.virtualMic, kAudioDevicePropertyDeviceIsRunningSomewhere)
         watch(&micWatch, want.mic, kAudioDevicePropertyNominalSampleRate)
-        // shortcut: 作れなかったときも、材料（デバイス、読み手の有無、設定）が変わるかスリープから復帰するまで試し直さない。
-        // 通知のたびに試すと、自分が作って壊した集約デバイスの通知で回り続ける。一時的な失敗が残るなら、間隔を空けた再試行を足す
+        watch(&outputWatch, want.output, kAudioDevicePropertyNominalSampleRate)
+        // 材料が同じなら何もしない（自分が作って壊した集約デバイスの通知で回り続けない）
         if !force, want == last { return }
         last = want
+        retry?.cancel()
+        retry = nil
         teardown()
         let status = build(want)
         if status != .running { teardown() } // 途中まで作ったものを壊す。何も書かないので仮想マイクは無音
         DispatchQueue.main.async { self.status = status }
+        // 作れなかった・権限が無いときは、2 秒おきに試し直す。どちらの状態も読み手がいるときにしか返らないので、
+        // 読み手がいなくなる（材料が変わる）か、作れるか、終了するかで止まる。通知ではなく時間で試すので、自分の通知では回らない
+        if status == .failed || status == .noMicPermission {
+            let item = DispatchWorkItem { [weak self] in self?.evaluate(force: true) }
+            retry = item
+            control.asyncAfter(deadline: .now() + 2, execute: item)
+        }
     }
 
     private func watch(_ slot: inout (id: AudioObjectID, remove: () -> Void)?, _ id: AudioObjectID?,
@@ -208,7 +234,7 @@ final class Engine: ObservableObject {
             let frames = m.mDataByteSize / 4 / m.mNumberChannels
             guard r.mDataByteSize / 4 / r.mNumberChannels == frames else { return } // 参照が無いなら積まない（無音）
             sc_dsp_capture(dsp, mic.assumingMemoryBound(to: Float.self), Int32(m.mNumberChannels),
-                           ref.assumingMemoryBound(to: Float.self), Int32(r.mNumberChannels), Int32(frames), bypass.pointee)
+                           ref.assumingMemoryBound(to: Float.self), Int32(r.mNumberChannels), Int32(frames), sc_flag_load(bypass))
         }
         guard status == noErr else { return .failed }
         status = AudioDeviceCreateIOProcIDWithBlock(&renderProc, bridge, nil) { _, _, _, output, _ in
@@ -231,10 +257,12 @@ final class Engine: ObservableObject {
         if let renderProc { AudioDeviceDestroyIOProcID(bridge, renderProc) }
         captureProc = nil
         renderProc = nil
-        if aggregate != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregate) }
+        // coreaudiod の再起動のあとは、古い番号がほかのデバイスに振り直されていることがあるので、番号で壊さない
+        if aggregate != kAudioObjectUnknown, !serverRestarted { AudioHardwareDestroyAggregateDevice(aggregate) }
         aggregate = AudioObjectID(kAudioObjectUnknown)
-        if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
+        if tap != kAudioObjectUnknown, !serverRestarted { AudioHardwareDestroyProcessTap(tap) }
         tap = AudioObjectID(kAudioObjectUnknown)
+        serverRestarted = false
         if let dsp { sc_dsp_destroy(dsp) }
         dsp = nil
     }

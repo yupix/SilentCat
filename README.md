@@ -33,6 +33,7 @@ sudo scripts/uninstall-driver.sh                            # 取り外し
 ```
 
 スクリプトを使わない取り外し: `sudo rm -rf /Library/Audio/Plug-Ins/HAL/SilentCat.driver && sudo killall coreaudiod`。
+FineTune などの音量調整アプリを使っていて、coreaudiod の再起動のあとに音の大きさがおかしくなったら、Mac の音量を下げてから、そのアプリを開き直す。
 `killall coreaudiod` で反映されないときは `sudo launchctl kickstart -k system/com.apple.audio.coreaudiod`、それでもだめなら再起動。
 
 ## 使い方

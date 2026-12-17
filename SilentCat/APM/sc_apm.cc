@@ -48,14 +48,16 @@ struct sc_dsp {
     std::vector<float> mic, ref; // 収音側のスレッドだけが触る
     int fill = 0;
 
-    // リング: 書き手は収音側、読み手は出力側。それぞれ自分の位置だけを書く。
+    // リング: 書き手は収音側、読み手は出力側。それぞれ自分の位置だけを書き、未読の場所は上書きしない。
     float ring[kRing] = {};
     std::atomic<int64_t> written{0};
-    int64_t read = 0;    // 出力側だけが触る
-    bool primed = false; // 出力側だけが触る
+    std::atomic<int64_t> read{0}; // 書くのは出力側だけ
+    bool primed = false;          // 出力側だけが触る
 
     void push(const float *s, int n) {
         int64_t w = written.load(std::memory_order_relaxed);
+        // 出力側が止まっていて満杯なら、新しいフレームを捨てる（読んでいる最中の場所へ書かない）
+        if (w + n - read.load(std::memory_order_acquire) > kRing) return;
         for (int i = 0; i < n; i++) ring[(w + i) & (kRing - 1)] = s[i];
         written.store(w + n, std::memory_order_release);
     }
@@ -120,18 +122,20 @@ int sc_dsp_render(sc_dsp *dsp, float *out, int out_channels, int frames) {
         const int64_t w = dsp->written.load(std::memory_order_acquire);
         const int64_t ms20 = dsp->frame * 2;
         // shortcut: 時計のずれは捨てる・無音で吸収する（100 ppm なら数分に 1 回の途切れ）。途切れが聞こえるなら残量に合わせた再標本化に替える
-        if (w - dsp->read > 5 * ms20) dsp->read = w - ms20; // 100 ms を超えてたまったら、最新の 20 ms だけ残す
+        int64_t r = dsp->read.load(std::memory_order_relaxed);
+        if (w - r > 5 * ms20) r = w - ms20; // 100 ms を超えてたまったら、最新の 20 ms だけ残す
         // 空になったあとは 20 ms たまるまで待つ（収音側の届く間隔のゆらぎで、毎回途切れないように）
-        if (!dsp->primed && w - dsp->read >= ms20) dsp->primed = true;
+        if (!dsp->primed && w - r >= ms20) dsp->primed = true;
         if (dsp->primed) {
-            got = int(std::min<int64_t>(w - dsp->read, frames));
+            got = int(std::min<int64_t>(w - r, frames));
             for (int i = 0; i < got; i++) {
-                float v = dsp->ring[(dsp->read + i) & (kRing - 1)];
+                float v = dsp->ring[(r + i) & (kRing - 1)];
                 for (int c = 0; c < out_channels; c++) out[i * out_channels + c] = v;
             }
-            dsp->read += got;
+            r += got;
             if (got < frames) dsp->primed = false;
         }
+        dsp->read.store(r, std::memory_order_release); // 読み終えた場所だけを書き手に明け渡す
     }
     for (int i = got * out_channels; i < frames * out_channels; i++) out[i] = 0;
     return got;

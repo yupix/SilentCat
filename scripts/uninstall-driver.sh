@@ -9,4 +9,5 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 rm -rf "$dest"
 echo "消しました: $dest"
+echo "FineTune などの音量調整アプリを使っていて、音の大きさがおかしくなったら、Mac の音量を下げてから、そのアプリを開き直してください"
 killall coreaudiod || echo "coreaudiod を再起動できませんでした。sudo launchctl kickstart -k system/com.apple.audio.coreaudiod を試すか、Mac を再起動してください" >&2

@@ -43,6 +43,11 @@ trap cleanup EXIT
 # 別の場所で仕上げて確かめてから入れ替える。ここまでで失敗しても、設置済みのドライバーには触らない
 stage=$(mktemp -d)
 cp -R "$src" "$stage/"
+# コピーしたもの自体を確かめる: 実体のディレクトリーで、中にシンボリックリンクが無いこと（リンクだと、設置後も root の外から差し替えられる）
+if [ -L "$stage/SilentCat.driver" ] || [ ! -d "$stage/SilentCat.driver" ] || [ -n "$(find "$stage/SilentCat.driver" -type l -print -quit)" ]; then
+    echo "ドライバーのバンドルにシンボリックリンクが含まれています。scripts/build-driver.sh をやり直してください" >&2
+    exit 1
+fi
 xattr -dr com.apple.quarantine "$stage/SilentCat.driver" 2>/dev/null || true
 chown -R root:wheel "$stage/SilentCat.driver"
 chmod -R u=rwX,go=rX "$stage/SilentCat.driver"
@@ -54,4 +59,5 @@ mv "$stage/SilentCat.driver" "$dest"
 swapping=0
 
 echo "設置しました: $dest"
+echo "FineTune などの音量調整アプリを使っていて、音の大きさがおかしくなったら、Mac の音量を下げてから、そのアプリを開き直してください"
 killall coreaudiod || echo "coreaudiod を再起動できませんでした。sudo launchctl kickstart -k system/com.apple.audio.coreaudiod を試すか、Mac を再起動してください" >&2

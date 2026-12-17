@@ -17,6 +17,10 @@ void sc_dsp_capture(sc_dsp *dsp, const float *mic, int mic_channels, const float
 // リングから取れたフレーム数を返し、残りは 0。
 int sc_dsp_render(sc_dsp *dsp, float *out, int out_channels, int frames);
 
+// UI スレッドが書き、IO スレッドが読む 1 つの値（bypass）の受け渡し。ロックしない。
+static inline void sc_flag_store(int *flag, int value) { __atomic_store_n(flag, value, __ATOMIC_RELAXED); }
+static inline int sc_flag_load(const int *flag) { return __atomic_load_n(flag, __ATOMIC_RELAXED); }
+
 #ifdef __cplusplus
 }
 #endif

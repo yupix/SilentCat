@@ -84,6 +84,17 @@ int main() {
         assert(!isZero(get(*l, 1440, 480, 10000 * ms)));
         assert(!isZero(get(*l, 1440, 480, 9999 * ms))); // 書き手の時刻が読み手より少し先でも無音にしない
     }
+    { // 6. 書き手が止まったあと（15 ms 超）は、残りを読み切ったら 0。戻って同じ音を繰り返さない
+        auto l = std::make_unique<Loop>(); total = 0;
+        put(*l, 4800, 0);
+        assert(isRun(get(*l, 0, 480, 0), 3360));
+        assert(isRun(get(*l, 480, 480, 30 * ms), 3840));
+        assert(isRun(get(*l, 960, 480, 30 * ms), 4320)); // 書いてある分は最後まで出す
+        assert(isZero(get(*l, 1440, 480, 30 * ms)));
+        assert(isZero(get(*l, 1920, 480, 30 * ms)));
+        put(*l, 480, 50 * ms); // 書き手が戻れば、合わせ直して続く
+        assert(isRun(get(*l, 2400, 480, 50 * ms), total - 960 - 480));
+    }
     puts("loop_test: ok");
     return 0;
 }

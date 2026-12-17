@@ -142,12 +142,18 @@ final class DSPTests: XCTestCase {
         XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 0) // 何も積んでいない
         XCTAssertEqual(out, [Float](repeating: 0, count: 4800))
 
-        // 100 ms を超えて積む（リングの容量も超える）→ 取れるのは最新の 20 ms
+        // 100 ms を超えて積む → 取れるのは最新の 20 ms
         let ramp = (0..<24000).map { Float($0 + 1) }
+        sc_dsp_capture(dsp, ramp, 1, ramp, 1, 7200, 1)
+        XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 960)
+        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(7200 - 960)..<7200]))
+        XCTAssertEqual(Array(out[960...]), [Float](repeating: 0, count: 4800 - 960))
+
+        // 出力側が読まないままリングの容量（16384）を超えて積む → 未読の場所は上書きせず、入らない分を捨てる。
+        // 入ったのは 10 ms × 34 個（16320 フレーム）で、取れるのはその最後の 20 ms
         sc_dsp_capture(dsp, ramp, 1, ramp, 1, 24000, 1)
         XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 960)
-        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(24000 - 960)...]))
-        XCTAssertEqual(Array(out[960...]), [Float](repeating: 0, count: 4800 - 960))
+        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(16320 - 960)..<16320]))
 
         // ステレオの出力は全チャンネル同じ値。参照なし（NULL）でも落ちない
         var stereo = [Float](repeating: -9, count: 2 * 960)
