@@ -1,0 +1,61 @@
+name: SilentCat
+options:
+  deploymentTarget:
+    macOS: "14.2"
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    ARCHS: arm64
+    SWIFT_VERSION: "5.0"
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    SWIFT_OBJC_BRIDGING_HEADER: SilentCat/SilentCat-Bridging-Header.h
+    HEADER_SEARCH_PATHS:
+      - $(SRCROOT)/vendor/src/webrtc-audio-processing-2.1/webrtc
+      - $(SRCROOT)/vendor/src/webrtc-audio-processing-2.1/subprojects/abseil-cpp-20240722.0
+    GCC_PREPROCESSOR_DEFINITIONS:
+      - $(inherited)
+      - WEBRTC_POSIX
+      - WEBRTC_MAC
+      - WEBRTC_LIBRARY_IMPL
+      - WEBRTC_APM_DEBUG_DUMP=0
+    OTHER_LDFLAGS:
+      - $(SRCROOT)/vendor/lib/libsc_webrtc_apm.a
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  SilentCat:
+    type: application
+    platform: macOS
+    sources:
+      - SilentCat
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.silentcat.SilentCat
+        INFOPLIST_FILE: SilentCat/Info.plist
+    dependencies:
+      - sdk: CoreAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+  # アプリを起動せずに走らせる（アプリを起動するとマイクを使い始める）ので、sc_apm を直接組み込む
+  SilentCatTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - SilentCatTests
+      - SilentCat/APM
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.silentcat.SilentCatTests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  SilentCat:
+    build:
+      targets:
+        SilentCat: all
+        SilentCatTests: [test]
+    test:
+      targets:
+        - SilentCatTests

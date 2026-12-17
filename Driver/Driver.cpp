@@ -54,7 +54,8 @@ std::shared_ptr<aspl::Device> makeDevice(const std::shared_ptr<aspl::Context> &c
 }
 
 std::shared_ptr<aspl::Driver> makeDriver() {
-    auto context = std::make_shared<aspl::Context>();
+    // 既定の Tracer は Release でも全呼び出しを syslog に書く。何も書かないものに替える
+    auto context = std::make_shared<aspl::Context>(std::make_shared<aspl::Tracer>(aspl::Tracer::Mode::Noop));
     auto handler = std::make_shared<Handler>();
     auto plugin = std::make_shared<aspl::Plugin>(context);
     plugin->AddDevice(makeDevice(context, "SilentCat Bridge", "app.silentcat.bridge", aspl::Direction::Output,

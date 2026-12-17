@@ -1,0 +1,5 @@
+// 既定は ad-hoc 署名。ad-hoc だとビルドのたびに権限の確認が出直すので、手元では
+// Local.xcconfig（コミットしない）に DEVELOPMENT_TEAM と CODE_SIGN_IDENTITY = Apple Development を書く。
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+#include? "Local.xcconfig"
