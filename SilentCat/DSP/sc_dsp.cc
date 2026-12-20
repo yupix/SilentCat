@@ -288,7 +288,7 @@ struct Aec {
         see = 0.98 * see + 0.02 * ee; sdd = 0.98 * sdd + 0.02 * dd;
         if (trial > 0 && refActive) {
             tm += em; tw += ee;
-            if (--trial == 0 && tm < 0.5 * tw) { // 覚えた応答のほうが 3 dB 以上よく引ける
+            if (--trial == 0 && tm < 0.8 * tw) { // 覚えた応答のほうが 1 dB 以上よく引ける（手元の声が重なると両方に同じだけ乗り、差が縮んで戻さない側に倒れる）
                 for (int c = 0; c < 2; c++) { memcpy(Wr[c].data(), Mr[c].data(), sizeof(float) * Wr[c].size()); memcpy(Wi[c].data(), Mi[c].data(), sizeof(float) * Wi[c].size()); }
                 warm();
             }
@@ -359,9 +359,19 @@ struct Aec {
                 den[k] = 1.0f / (p.rm * std::max(sxx[k], 0.0f) + s + 1e-10f);
             }
             const float a2 = p.a * p.a, qn = (1 - a2) * p.q;
-            const bool memUpd = wideRun >= 2 * kTrial && trial == 0; // 広い帯域で 0.5 秒続いてから追う
-            const float mb = B / (2.0f * 48000);
-            if (memUpd) mtrained++;
+            // 覚えた応答は、広い帯域で 0.5 秒続いてから、鳴っている所だけ追う。16 回に 1 回（毎回やると処理時間が 8 割増える）
+            if (wideRun >= 2 * kTrial && trial == 0) {
+                mtrained++;
+                if (mtrained % 16 == 0) {
+                    const float mb = 16 * B / (2.0f * 48000);
+                    for (int c = 0; c < 2; c++)
+                        for (int q = 0; q < P; q++) {
+                            float *mr = &Mr[c][size_t(q) * K], *mi = &Mi[c][size_t(q) * K];
+                            const float *wr = &Wr[c][size_t(q) * K], *wi = &Wi[c][size_t(q) * K];
+                            for (int k = 0; k < K; k++) { const float g = mb * m[c][k]; mr[k] += g * (wr[k] - mr[k]); mi[k] += g * (wi[k] - mi[k]); }
+                        }
+                }
+            }
             for (int q = 0; q < P; q++) {
                 const size_t xo = size_t((head + q) % P) * K, o = size_t(q) * K;
                 const float *xlr = &Xr[0][xo], *xli = &Xi[0][xo], *xrr = &Xr[1][xo], *xri = &Xi[1][xo];
@@ -384,10 +394,6 @@ struct Aec {
                     const bool ul = ml > 0, ur = mr > 0; // 予測も、鳴っている所だけ
                     if (ul) { pl = a2 * pl + qn * (wl_r * wl_r + wl_i * wl_i) + p.qfloor; wl_r *= p.a; wl_i *= p.a; }
                     if (ur) { pr = a2 * pr + qn * (wr_r * wr_r + wr_i * wr_i) + p.qfloor; wr_r *= p.a; wr_i *= p.a; }
-                    if (memUpd) {
-                        if (ul) { Mr[0][o + k] += mb * (wl_r - Mr[0][o + k]); Mi[0][o + k] += mb * (wl_i - Mi[0][o + k]); }
-                        if (ur) { Mr[1][o + k] += mb * (wr_r - Mr[1][o + k]); Mi[1][o + k] += mb * (wr_i - Mi[1][o + k]); }
-                    }
                     if (ul && ur) { cr *= a2; ci *= a2; }
                     if (x2x2) { // 半正定値を保つ
                         float lim = 0.999f * pl * pr, c2 = cr * cr + ci * ci;
