@@ -94,10 +94,13 @@ final class DSPTests: XCTestCase {
     }
 
     /// 収音側と出力側を chunk フレームずつ交互に呼び、出力をつなげて返す。ref は refChannels チャンネルのインターリーブ
-    func run(mic: [Float], ref: [Float], ns: Bool, bypass: Bool = false, chunk: Int = 480, refChannels: Int = 1) -> [Float] {
+    /// before は作った直後、after は壊す直前に呼ぶ（覚えたフィルターの読み込みと書き出し）
+    func run(mic: [Float], ref: [Float], ns: Bool, bypass: Bool = false, chunk: Int = 480, refChannels: Int = 1,
+             before: (OpaquePointer?) -> Void = { _ in }, after: (OpaquePointer?) -> Void = { _ in }) -> [Float] {
         let dsp = sc_dsp_create(Int32(Self.fs), ns ? 1 : 0)
         XCTAssertNotNil(dsp)
-        defer { sc_dsp_destroy(dsp) }
+        before(dsp)
+        defer { after(dsp); sc_dsp_destroy(dsp) }
         var out = [Float](repeating: -9, count: mic.count / chunk * chunk)
         for at in stride(from: 0, to: out.count, by: chunk) {
             mic.withUnsafeBufferPointer { m in
@@ -122,28 +125,28 @@ final class DSPTests: XCTestCase {
     static let stereoReference = zip(left, right).flatMap { [$0, $1] }
     static let stereoEcho = scaled(zip(echo(of: left), echo(of: right, seed: 11)).map { $0 + 0.7 * $1 }, dBFS: -16, 2, 8)
 
-    /// 左右で違う音楽が消える。参照を左右の平均の 1 本にすると、左右の差の成分が引けずに落ちる。
-    /// 実測: 左右別々で 28.1 dB、平均の 1 本で 11.5 dB。
+    /// 左右で違う音楽が消える（左右の平均の 1 本を参照にすると、左右の差の成分は引けない）。実測 33.6 dB。
+    /// 合成のエコーは歪みが無いので、実機の値（線形で 15〜20 dB）より大きく出る。
     func testStereoMusicIsRemoved() {
         let out = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: false, refChannels: 2)
         let reduction = Self.dB(Self.power(Self.stereoEcho, 5, 10)) - Self.dB(Self.power(out, 5, 10))
         print("stereo echo reduction: \(reduction) dB")
-        XCTAssertGreaterThan(reduction, 24)
+        XCTAssertGreaterThan(reduction, 31)
     }
 
     func checkEchoRemoved(ns: Bool) {
         let out = run(mic: Self.echoOnly, ref: Self.reference, ns: ns)
         let reduction = Self.dB(Self.power(Self.echoOnly, 5, 10)) - Self.dB(Self.power(out, 5, 10))
         print("echo reduction ns=\(ns): \(reduction) dB")
-        XCTAssertGreaterThan(reduction, 20)
+        XCTAssertGreaterThan(reduction, ns ? 43 : 36) // 実測 45.6 / 38.8 dB
     }
 
     func checkBypass(ns: Bool) {
-        let ramp = (0..<4800).map { Float($0 + 1) }
+        let ramp = (0..<9600).map { Float($0 + 1) }
         let out = run(mic: ramp, ref: ramp, ns: ns, bypass: true)
         let first = out.firstIndex { $0 != 0 }!
-        XCTAssertEqual(first, 480) // 20 ms たまってから出し始める
-        XCTAssertEqual(Array(out[first..<4800]), Array(ramp[0..<(4800 - first)]))
+        XCTAssertLessThanOrEqual(first, 1440) // 20 ms たまってから出し始める（256 フレーム単位で積むので、少し遅れる）
+        XCTAssertEqual(Array(out[first..<9600]), Array(ramp[0..<(9600 - first)])) // 処理を通らない、そのままのマイク
     }
 
     func testEchoIsRemoved() { checkEchoRemoved(ns: false) }
@@ -152,11 +155,9 @@ final class DSPTests: XCTestCase {
     func testBypassPassesMicThroughWithNoiseSuppression() { checkBypass(ns: true) }
 
     /// ステレオの音楽が声より 10 dB 大きいダブルトークで、声が残る。平均ではなく 100 ms の窓ごとに見る
-    /// （実機では、平均は残っていても、帯域ごと・短い間だけ声がほぼ消えた）。
+    /// （平均は残っていても、帯域ごと・短い間だけ声がほぼ消える失敗があるため）。
     /// 比べる相手は、声だけを同じ処理に通した出力（処理そのものの位相のずれを数えないため）。
-    /// 実測（全体の下位 10% / 高域の下位 10%）: 今の調整値 -5.9 / -4.0 dB、実機で声の高域が消えた組み合わせ
-    /// （短いフィルターで、高域のしきい値と響きの見積もりが前のまま）-10.0 / -8.0 dB、長いフィルターの前の値 -8.4 / -7.2 dB、
-    /// AEC3 の既定値は全体で -36 dB。しきい値は今の値から約 2 dB の余裕（処理は決定的なので、値は毎回同じ）。
+    /// 実測: 中央 -1.1 dB、下位 10% -2.7 dB、-12 dB 未満の窓 0%、高域の下位 10% -1.8 dB。しきい値は 2〜3 dB の余裕。
     func testVoiceSurvivesDoubleTalk() {
         let silence = [Float](repeating: 0, count: Self.speech.count)
         let solo = run(mic: Self.speech, ref: silence, ns: false)
@@ -171,10 +172,10 @@ final class DSPTests: XCTestCase {
         let highLevels = Self.windowLevels(of: high(solo), in: high(processed), 6, 10)
         let highLow = highLevels[highLevels.count / 10]
         print("double-talk voice high band: median \(highLevels[highLevels.count / 2]) dB, p10 \(highLow) dB")
-        XCTAssertGreaterThan(highLow, -6)
-        XCTAssertGreaterThan(median, -4)
-        XCTAssertGreaterThan(low, -8)
-        XCTAssertLessThan(lost, 0.12)
+        XCTAssertGreaterThan(highLow, -4.5)
+        XCTAssertGreaterThan(median, -3.5)
+        XCTAssertGreaterThan(low, -5.5)
+        XCTAssertLessThan(lost, 0.05)
     }
 
     func testRingBounds() {
@@ -184,33 +185,117 @@ final class DSPTests: XCTestCase {
         XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 0) // 何も積んでいない
         XCTAssertEqual(out, [Float](repeating: 0, count: 4800))
 
-        // 100 ms を超えて積む → 取れるのは最新の 20 ms
+        // 100 ms を超えて積む（256 フレーム × 28 個 = 7168）→ 取れるのは最新の 20 ms
         let ramp = (0..<24000).map { Float($0 + 1) }
         sc_dsp_capture(dsp, ramp, 1, ramp, 1, 7200, 1)
         XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 960)
-        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(7200 - 960)..<7200]))
+        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(7168 - 960)..<7168]))
         XCTAssertEqual(Array(out[960...]), [Float](repeating: 0, count: 4800 - 960))
 
         // 出力側が読まないままリングの容量（16384）を超えて積む → 未読の場所は上書きせず、入らない分を捨てる。
-        // 入ったのは 10 ms × 34 個（16320 フレーム）で、取れるのはその最後の 20 ms
+        // 入ったのは 256 フレーム × 64 個（前の端数 32 フレーム + 今回の先頭 16352 フレーム）で、取れるのはその最後の 20 ms
         sc_dsp_capture(dsp, ramp, 1, ramp, 1, 24000, 1)
         XCTAssertEqual(sc_dsp_render(dsp, &out, 1, 4800), 960)
-        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(16320 - 960)..<16320]))
+        XCTAssertEqual(Array(out[0..<960]), Array(ramp[(16352 - 960)..<16352]))
 
         // ステレオの出力は全チャンネル同じ値。参照なし（NULL）でも落ちない
+        let other = sc_dsp_create(48000, 1)
+        defer { sc_dsp_destroy(other) }
         var stereo = [Float](repeating: -9, count: 2 * 960)
-        sc_dsp_capture(dsp, ramp, 1, nil, 0, 960, 1)
-        XCTAssertEqual(sc_dsp_render(dsp, &stereo, 2, 960), 960)
+        sc_dsp_capture(other, ramp, 1, nil, 0, 1024, 1)
+        XCTAssertEqual(sc_dsp_render(other, &stereo, 2, 960), 960)
         XCTAssertEqual(stereo[0], 1); XCTAssertEqual(stereo[1], 1); XCTAssertEqual(stereo[1919], 960)
 
-        XCTAssertNil(sc_dsp_create(44100, 0))
+        XCTAssertNil(sc_dsp_create(44100, 0)) // 定数は 48 kHz で決めてある
     }
 
-    /// 10 ms の倍数でない大きさ（512）で呼んでも、順序と個数が合う
+    /// 256 フレームの倍数（512）でもそうでなくても（441）、順序と個数が合う
     func testOddChunkKeepsOrderAndCount() {
-        let ramp = (0..<51200).map { Float($0 + 1) }
-        let out = run(mic: ramp, ref: ramp, ns: false, bypass: true, chunk: 512).prefix(51200).filter { $0 != 0 }
-        XCTAssertEqual(Array(out), Array(ramp[0..<out.count])) // 抜けも重なりもない
-        XCTAssertGreaterThan(out.count, 51200 - 2400)          // 残りは 10 ms の端数とリングの中だけ
+        for chunk in [512, 441] {
+            let ramp = (0..<(chunk * 100)).map { Float($0 + 1) }
+            let out = run(mic: ramp, ref: ramp, ns: false, bypass: true, chunk: chunk).prefix(ramp.count).filter { $0 != 0 }
+            XCTAssertEqual(Array(out), Array(ramp[0..<out.count])) // 抜けも重なりもない
+            XCTAssertGreaterThan(out.count, ramp.count - 2400)     // 残りは 256 フレームの端数とリングの中だけ
+        }
+    }
+
+    static func exported(_ dsp: OpaquePointer?) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: Int(sc_dsp_state_size(dsp)))
+        let n = sc_dsp_state_export(dsp, &bytes, Int32(bytes.count))
+        return Array(bytes.prefix(Int(n)))
+    }
+
+    /// 覚えたフィルターを書いて読むと、始めてすぐの音楽の消え方が初回より良い。合わない・壊れた中身は使わず、何も変えない。
+    /// 実測: 最初の 1 秒（0.2〜1.2 秒）の減衰は、初回 6.8 dB、覚えた後 54.4 dB。
+    func testLearnedFilterRoundTrip() {
+        var state: [UInt8] = []
+        let cold = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2, after: { state = Self.exported($0) })
+        XCTAssertEqual(state.count, Int(sc_dsp_state_size(sc_dsp_create(48000, 1))))
+        func early(_ out: [Float]) -> Double { Self.dB(Self.power(Self.stereoEcho, 0.2, 1.2)) - Self.dB(Self.power(out, 0.2, 1.2)) }
+        var imported: Int32 = -1
+        let warm = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2,
+                       before: { imported = sc_dsp_state_import($0, state, Int32(state.count)) })
+        XCTAssertEqual(imported, 1)
+        print("first second: cold \(early(cold)) dB, warm \(early(warm)) dB")
+        XCTAssertGreaterThan(early(warm), early(cold) + 20)
+
+        // 学習が足りない（参照が鳴っている時間が 10 秒に満たない）うちは書き出さない
+        var short: [UInt8] = [1]
+        _ = run(mic: Array(Self.stereoEcho.prefix(5 * Self.fs)), ref: Array(Self.stereoReference.prefix(10 * Self.fs)), ns: true, refChannels: 2,
+                after: { short = Self.exported($0) })
+        XCTAssertEqual(short.count, 0)
+
+        // 大きさ・版・中身が合わないものは 0 を返し、出力は初回と同じ
+        var badSize = state; badSize.removeLast()
+        var badVersion = state; badVersion[0] ^= 0xff
+        var notFinite = state; notFinite.replaceSubrange(1000..<1004, with: [0, 0, 0xc0, 0x7f]) // NaN
+        for bad in [badSize, badVersion, notFinite] {
+            var result: Int32 = -1
+            let out = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2,
+                          before: { result = sc_dsp_state_import($0, bad, Int32(bad.count)) })
+            XCTAssertEqual(result, 0)
+            XCTAssertEqual(out, cold)
+        }
+    }
+
+    /// スピーカーの音量を途中で +12 dB にしても（参照は変わらず、エコーだけ 4 倍）、5 秒後には消えている。
+    /// 実測 34.5 dB。
+    func testVolumeStepRecovers() {
+        let step = 4 * Self.fs
+        let mic = Self.stereoEcho.enumerated().map { $0.offset < step ? $0.element * 0.25 : $0.element }
+        let out = run(mic: mic, ref: Self.stereoReference, ns: false, refChannels: 2)
+        let reduction = Self.dB(Self.power(mic, 9, 10)) - Self.dB(Self.power(out, 9, 10))
+        print("after volume step: \(reduction) dB")
+        XCTAssertGreaterThan(reduction, 31)
+    }
+
+    /// 参照が無音・片側だけ・NaN や無限大入りでも、出力は有限で、マイクより大きくならない
+    func testOddReferencesStayFiniteAndQuiet() {
+        let n = Self.stereoReference.count
+        let silent = [Float](repeating: 0, count: n)
+        let leftOnly = Self.stereoReference.enumerated().map { $0.offset % 2 == 0 ? $0.element : 0 }
+        var broken = Self.stereoReference
+        for i in stride(from: 48000, to: n, by: 9973) { broken[i] = i % 2 == 0 ? .nan : .infinity }
+        var brokenMic = Self.stereoEcho
+        brokenMic[100_000] = .nan; brokenMic[200_000] = -.infinity
+        for (name, mic, ref) in [("silent", Self.stereoEcho, silent), ("left only", Self.stereoEcho, leftOnly),
+                                 ("broken ref", Self.stereoEcho, broken), ("broken mic", brokenMic, Self.stereoReference)] {
+            let out = run(mic: mic, ref: ref, ns: true, refChannels: 2)
+            XCTAssertTrue(out.allSatisfy { $0.isFinite }, name)
+            let gain = Self.dB(Self.power(out, 1, 10)) - Self.dB(Self.power(Self.stereoEcho, 1, 10))
+            print("odd reference (\(name)): out - mic = \(gain) dB")
+            XCTAssertLessThan(gain, 0.5, name)
+        }
+    }
+
+    /// 同じ 10 秒を 3 回流す（長い動作の短い版。30 分以上の分はオフラインで確かめた）: 有限のまま、後のほうが悪くならない
+    func testStaysStableOverTime() {
+        let mic = Self.stereoEcho + Self.stereoEcho + Self.stereoEcho
+        let ref = Self.stereoReference + Self.stereoReference + Self.stereoReference
+        let out = run(mic: mic, ref: ref, ns: true, refChannels: 2)
+        XCTAssertTrue(out.allSatisfy { $0.isFinite })
+        func reduction(_ from: Double) -> Double { Self.dB(Self.power(mic, from, from + 5)) - Self.dB(Self.power(out, from, from + 5)) }
+        print("stability: \(reduction(5)) dB, \(reduction(15)) dB, \(reduction(25)) dB")
+        XCTAssertGreaterThan(reduction(25), 58) // 実測 40.1 → 58.0 → 61.4 dB
     }
 }

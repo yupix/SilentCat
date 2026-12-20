@@ -11,17 +11,6 @@ settings:
     SWIFT_VERSION: "5.0"
     CLANG_CXX_LANGUAGE_STANDARD: c++17
     SWIFT_OBJC_BRIDGING_HEADER: SilentCat/SilentCat-Bridging-Header.h
-    HEADER_SEARCH_PATHS:
-      - $(SRCROOT)/vendor/src/webrtc-audio-processing-2.1/webrtc
-      - $(SRCROOT)/vendor/src/webrtc-audio-processing-2.1/subprojects/abseil-cpp-20240722.0
-    GCC_PREPROCESSOR_DEFINITIONS:
-      - $(inherited)
-      - WEBRTC_POSIX
-      - WEBRTC_MAC
-      - WEBRTC_LIBRARY_IMPL
-      - WEBRTC_APM_DEBUG_DUMP=0
-    OTHER_LDFLAGS:
-      - $(SRCROOT)/vendor/lib/libsc_webrtc_apm.a
     GENERATE_INFOPLIST_FILE: NO
 targets:
   SilentCat:
@@ -39,17 +28,20 @@ targets:
       - sdk: CoreAudio.framework
       - sdk: AudioToolbox.framework
       - sdk: AVFoundation.framework
-  # アプリを起動せずに走らせる（アプリを起動するとマイクを使い始める）ので、sc_apm を直接組み込む
+      - sdk: Accelerate.framework
+  # アプリを起動せずに走らせる（アプリを起動するとマイクを使い始める）ので、sc_dsp を直接組み込む
   SilentCatTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - SilentCatTests
-      - SilentCat/APM
+      - SilentCat/DSP
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.silentcat.SilentCatTests
         GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - sdk: Accelerate.framework
 schemes:
   SilentCat:
     build:
