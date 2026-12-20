@@ -37,11 +37,18 @@ struct Params {
     float p0 = 0.01f;        // 誤差分散の初期値（何も覚えていないとき）
     float pwarm = 0.00005f;  // 覚えたフィルターで始めるときの誤差分散（下限）
     float pwrel = 1.0f;      // 同、|W|² に比例するぶん（音量が変わっていても形を保ったまま合い直せるように）
+    float pwnone = 1e-3f;    // 同、係数のパワーがいちばん大きい周波数のこの倍（-30 dB）より小さい周波数は、覚えていないとみて p0 から始める
     float psi = 0.8f;        // 近端パワーの平滑
     float inst = 1.0f;       // 近端パワーに瞬時値を混ぜる（1 = max(平滑, 瞬時)）
     float rm = 1.0f;         // 分母と分散の更新に掛ける係数（ブロック長 / FFT 長）
     float xch = 1;           // 1 = 左右の誤差の相関も持つ（区画・周波数ごとに 2×2）
     float constrain = 2;     // 1 回に拘束をかける区画の数（0 = 拘束なし）
+    float refmin = 1e-7f;    // 参照の履歴のパワー（1 標本あたり）がこれ（白色で -70 dBFS 相当）以下の周波数は、観測が無いとみて係数と誤差分散を保つ。
+                             // 窓を掛けたスペクトルで見る（掛けないと、鳴っている帯域からの漏れが -40〜-50 dB あり、鳴っていない帯域も鳴って見える）
+    float refquiet = 1e-6f;  // 参照の 1 回ぶんのパワー（1 標本あたり）がこれ（-60 dBFS）以下の回が履歴の長さだけ続いたチャンネルも、同じ
+    float probe = 3;         // 覚えたフィルターを読んでから、参照が鳴っている間のこの秒数は、合っているかを試す
+    float probelim = 0.25f;  // 同、その間に 誤差 > マイク + これ × エコーの推定（パワーの合計）なら、捨てて初回の状態から始める（0.25 秒たってから）
+    float probeslow = -0.2f; // 同、1 秒たってからの条件（引けてはいるが、エコーの推定の 2 割ぶんも減っていない）
     // 残り
     float n2 = 1024;         // 抑圧の FFT（遅延は n2 - 256 フレーム）
     float over = 2.0f;       // 残留エコーの見積もりに掛ける倍率
@@ -89,6 +96,7 @@ struct Aec {
     Fft fft, fft2;
     // 線形
     std::vector<float> xbuf[2], Xr[2], Xi[2], Wr[2], Wi[2], Pv[2], Pcr, Pci; // X は [区画][K] の輪。Pc は左右の相関
+    std::vector<float> bh, Xh[2]; // 窓を掛けた参照のパワー（X と同じ輪）。どの周波数が鳴っているかを見るだけに使う
     int head = 0, cons = 0;
     std::vector<float> Yr, Yi, Er, Ei, psi, tmp, tmp2, sxx;
     double see = 0, sdd = 0;
@@ -97,7 +105,13 @@ struct Aec {
     std::vector<float> E2r, E2i, Y2r, Y2i, Pe, Py, Pys, Eh, Yh, Pey, Pyy, leak, Ns, Nmin, Nmin2, noise, gprev, peprev, G;
     int ncount = 0;
     bool nseeded = false;
-    long trained = 0; // 参照が鳴っている間に進んだ回数（発散の見張りが働いたら 0 に戻す）。保存してよいかの目安
+    long trained = 0; // 参照が広い帯域（3 kHz ぶん以上）で鳴っている間に進んだ回数（発散の見張りが働いたら 0 に戻す）。保存してよいかの目安。
+                      // 純音のような狭い参照は数えない（その周波数の近くしか決まらず、それだけで覚えた保存から始めると初回より悪い）
+    bool adapted = false; // 作ってから（読んでから）学習が進んだ。進まなかった回は、書き出すものが無い
+    long probe = 0;       // 読んだフィルターを試している残りの回数（参照が鳴っている回だけ数える）
+    double pe = 0, pd = 0, py = 0; // 同、その間の誤差・マイク・エコーの推定のパワーの合計
+    int age = 0;          // 作ってから進んだ回数（P まで）。参照の履歴が埋まるまでは、エコーの推定が欠ける
+    int quiet[2] = {MAXP, MAXP}; // 参照が静かな回が続いた数（左右）
 
     explicit Aec(const Params &pp)
         : p(pp), P(std::clamp(int(pp.parts), 1, MAXP)), N2(int(pp.n2)), K2(N2 / 2 + 1), fft(N), fft2(N2) {
@@ -106,7 +120,11 @@ struct Aec {
             Xr[c].assign(size_t(P) * K, 0); Xi[c].assign(size_t(P) * K, 0);
             Wr[c].assign(size_t(P) * K, 0); Wi[c].assign(size_t(P) * K, 0);
             Pv[c].assign(size_t(P) * K, p.p0);
+            Xh[c].assign(size_t(P) * K, 0);
         }
+        bh.resize(N);
+        // Blackman-Harris（4 項）。漏れが -92 dB で、強い音の隣（±4 本）より外は鳴って見えない
+        for (int i = 0; i < N; i++) { const float t = 2 * float(M_PI) * i / N; bh[i] = 0.35875f - 0.48829f * cosf(t) + 0.14128f * cosf(2 * t) - 0.01168f * cosf(3 * t); }
         Pcr.assign(size_t(P) * K, 0); Pci.assign(size_t(P) * K, 0);
         Yr.assign(K, 0); Yi.assign(K, 0); Er.assign(K, 0); Ei.assign(K, 0); psi.assign(K, 0); sxx.assign(K, 0);
         tmp.assign(std::max(N, N2), 0); tmp2.assign(std::max(N, N2), 0);
@@ -128,7 +146,7 @@ struct Aec {
     }
     // 学習が足りない・発散の見張りが働いた直後・中身が有限でないときは書かない（前の良い保存を上書きしないように）
     bool save(char *o) const {
-        if (trained < kMinTrained) return false;
+        if (trained < kMinTrained || !adapted) return false;
         for (int c = 0; c < 2; c++) if (!sane(Wr[c].data(), Wr[c].size()) || !sane(Wi[c].data(), Wi[c].size())) return false;
         int h[3] = {kStateVersion, P, K};
         memcpy(o, h, sizeof h); o += sizeof h;
@@ -149,22 +167,32 @@ struct Aec {
             memcpy(Wr[c].data(), &w[(2 * c) * m], sizeof(float) * m); memcpy(Wi[c].data(), &w[(2 * c + 1) * m], sizeof(float) * m);
             // 形は合っているが大きさは違うかもしれない、として始める（音量が変わっていても 1〜2 秒で合い直す）
             for (size_t i = 0; i < m; i++) Pv[c][i] = p.pwarm + p.pwrel * (Wr[c][i] * Wr[c][i] + Wi[c][i] * Wi[c][i]);
+            // 参照が鳴らなかった帯域（声だけを流して覚えた保存の高域など）は係数が 0 に近い。そこを小さい誤差分散で始めると、初回より遅い
+            float pk[K] = {}, top = 0;
+            for (int q = 0; q < P; q++) for (int k = 0; k < K; k++) pk[k] += Pv[c][size_t(q) * K + k] - p.pwarm;
+            for (int k = 0; k < K; k++) top = std::max(top, pk[k]);
+            for (int k = 0; k < K; k++) if (pk[k] < p.pwnone * top) for (int q = 0; q < P; q++) Pv[c][size_t(q) * K + k] = p.p0;
         }
         std::fill(Pcr.begin(), Pcr.end(), 0.0f); std::fill(Pci.begin(), Pci.end(), 0.0f);
-        trained = kMinTrained; // 読んだものは、そのまま書き戻してよい
+        trained = kMinTrained; // 読んだものは、学習済みとして扱う（書き出すのは、この後に参照が鳴ってから）
+        adapted = false;
+        probe = long(p.probe * 48000 / B); pe = pd = py = 0;
         return true;
     }
 
     // mic・refL・refR は B フレーム。out に B フレーム（N2 - B フレーム = 16 ms 遅れた音）
     void process(const float *mic, const float *refL, const float *refR, float *out) {
-        // 有限でない標本は 0 にする（1 つでも入ると状態が全部 NaN になる）
+        // 有限でない標本は 0 に、極端に大きい標本は ±8 にする（1 つでも入ると、パワーの積があふれて状態が NaN のまま残る）
+        auto safe = [](float v) { return std::isfinite(v) ? std::clamp(v, -8.0f, 8.0f) : 0.0f; };
         float cm[B], cl[B], cr[B];
-        double refPower = 0;
+        double pw[2] = {0, 0};
         for (int i = 0; i < B; i++) {
-            cm[i] = std::isfinite(mic[i]) ? mic[i] : 0; cl[i] = std::isfinite(refL[i]) ? refL[i] : 0; cr[i] = std::isfinite(refR[i]) ? refR[i] : 0;
-            refPower += double(cl[i]) * cl[i] + double(cr[i]) * cr[i];
+            cm[i] = safe(mic[i]); cl[i] = safe(refL[i]); cr[i] = safe(refR[i]);
+            pw[0] += double(cl[i]) * cl[i]; pw[1] += double(cr[i]) * cr[i];
         }
-        if (refPower > 2e-6 * B) trained++; // 左右とも -60 dBFS より大きい
+        const bool refActive = pw[0] + pw[1] > 2e-6 * B; // 左右の合計が -57 dBFS より大きい
+        for (int c = 0; c < 2; c++) quiet[c] = pw[c] > p.refquiet * B ? 0 : std::min(quiet[c] + 1, P);
+        const bool live[2] = {quiet[0] < P, quiet[1] < P};
         mic = cm; refL = cl; refR = cr;
         const float *ref[2] = {refL, refR};
         head = (head + P - 1) % P;
@@ -172,6 +200,10 @@ struct Aec {
             memmove(xbuf[c].data(), xbuf[c].data() + B, sizeof(float) * B);
             memcpy(xbuf[c].data() + B, ref[c], sizeof(float) * B);
             fft.fwd(xbuf[c].data(), &Xr[c][size_t(head) * K], &Xi[c][size_t(head) * K]);
+            vDSP_vmul(xbuf[c].data(), 1, bh.data(), 1, tmp.data(), 1, N);
+            fft.fwd(tmp.data(), Er.data(), Ei.data());
+            float *xh = &Xh[c][size_t(head) * K];
+            for (int k = 0; k < K; k++) xh[k] = Er[k] * Er[k] + Ei[k] * Ei[k];
         }
         // エコーの推定
         std::fill(Yr.begin(), Yr.end(), 0.0f); std::fill(Yi.begin(), Yi.end(), 0.0f);
@@ -188,19 +220,47 @@ struct Aec {
         float *y = tmp.data() + B; // 後ろ半分が有効
         float e[B];
         double ee = 0, dd = 0;
-        for (int i = 0; i < B; i++) { e[i] = mic[i] - y[i]; ee += double(e[i]) * e[i]; dd += double(mic[i]) * mic[i]; }
+        double yy = 0;
+        for (int i = 0; i < B; i++) { e[i] = mic[i] - y[i]; ee += double(e[i]) * e[i]; dd += double(mic[i]) * mic[i]; yy += double(y[i]) * y[i]; }
         float yk[B];
         memcpy(yk, y, sizeof yk);
         // 発散の見張り: 誤差がマイクより大きい状態が続いたら捨ててやり直す
         see = 0.98 * see + 0.02 * ee; sdd = 0.98 * sdd + 0.02 * dd;
-        if (!std::isfinite(ee) || (see > 4 * sdd && sdd > 1e-9)) {
+        // 読んだフィルターを試す。合っていれば 誤差 ≈ マイク − エコーの推定、まるで合っていなければ 誤差 ≈ マイク + エコーの推定
+        // （パワー。声はエコーの推定と相関が無いので、重なっていても同じ）。後者に近ければ捨てる: 参照の遅れが変わった後の
+        // フィルターは、持ち続けると 10 秒以上、初回より悪い。響きや音量だけが変わったものは前者に近く、持ち続けたほうが良い。
+        // はっきり後者なら 0.25 秒で、あいまいなら 1 秒待って判断する（音量が 12 dB 下がっただけのものは、最初の 1 秒は
+        // あいまいに見えるが、合い直して前者に近づく）
+        if (age < P) age++;
+        const long probeLen = long(p.probe * 48000 / B);
+        if (probe > 0 && refActive && age >= P) { probe--; pe += ee; pd += dd; py += yy; }
+        const long probed = probeLen - probe;
+        const bool stale = probe > 0 && probed >= 47 && pe > pd + (probed >= 188 ? p.probeslow : p.probelim) * py;
+        if (!std::isfinite(ee) || stale || (see > 4 * sdd && sdd > 1e-9)) {
             for (int c = 0; c < 2; c++) { std::fill(Wr[c].begin(), Wr[c].end(), 0.0f); std::fill(Wi[c].begin(), Wi[c].end(), 0.0f); std::fill(Pv[c].begin(), Pv[c].end(), p.p0); }
             std::fill(Pcr.begin(), Pcr.end(), 0.0f); std::fill(Pci.begin(), Pci.end(), 0.0f);
             std::fill(psi.begin(), psi.end(), 0.0f);
             see = sdd = 0;
-            trained = 0;
+            trained = 0; probe = 0;
             memcpy(e, mic, sizeof e); memset(yk, 0, sizeof yk);
-        } else {
+        } else if (live[0] || live[1]) {
+            // 参照が鳴っている所（左右・周波数ごと）だけを更新する。鳴っていない所は、係数も誤差分散もそのまま保つ。
+            // 理由: 観測が無いまま予測（係数を a 倍にして忘れ、誤差分散を増やす）だけを続けると、係数が 1 秒に 0.33 dB ずつ消える。
+            // ごく小さい参照で更新を続けると、声と雑音に合わせて係数が動く。誤差分散を増やしておくと、再開の最初の音で係数が大きく動く
+            // （声と重なると乱れる）。保っておけば、音楽が続いていたときと同じ速さで合い直す
+            float m[2][K];
+            for (int c = 0; c < 2; c++) {
+                float xp[K] = {};
+                for (int q = 0; q < P; q++) {
+                    const float *xh = &Xh[c][size_t(q) * K];
+                    for (int k = 0; k < K; k++) xp[k] += xh[k];
+                }
+                const float thr = p.refmin * 0.258f * N * P; // 0.258 = 窓の 2 乗の平均
+                for (int k = 0; k < K; k++) m[c][k] = live[c] && xp[k] > thr ? 1.0f : 0.0f;
+            }
+            int wide = 0;
+            for (int k = 0; k < K; k++) wide += m[0][k] + m[1][k] > 0;
+            if (refActive && wide >= K / 8) { trained++; adapted = true; }
             // カルマンの更新
             memset(tmp2.data(), 0, sizeof(float) * B);
             memcpy(tmp2.data() + B, e, sizeof(float) * B);
@@ -210,12 +270,13 @@ struct Aec {
             // g = P·conj(x)（区画ごとに左右の 2 本）。sxx = Σ xᵀ P x*
             for (int q = 0; q < P; q++) {
                 const size_t xo = size_t((head + q) % P) * K, o = size_t(q) * K;
-                const float *lr = &Xr[0][xo], *li = &Xi[0][xo], *rr = &Xr[1][xo], *ri = &Xi[1][xo];
+                const float *xlr = &Xr[0][xo], *xli = &Xi[0][xo], *xrr = &Xr[1][xo], *xri = &Xi[1][xo];
                 for (int k = 0; k < K; k++) {
+                    const float lr = xlr[k] * m[0][k], li = xli[k] * m[0][k], rr = xrr[k] * m[1][k], ri = xri[k] * m[1][k];
                     float cr = x2x2 ? Pcr[o + k] : 0, ci = x2x2 ? Pci[o + k] : 0;
-                    float glr = Pv[0][o + k] * lr[k] + cr * rr[k] + ci * ri[k], gli = -Pv[0][o + k] * li[k] - cr * ri[k] + ci * rr[k];
-                    float grr = cr * lr[k] - ci * li[k] + Pv[1][o + k] * rr[k], gri = -cr * li[k] - ci * lr[k] - Pv[1][o + k] * ri[k];
-                    sxx[k] += lr[k] * glr - li[k] * gli + rr[k] * grr - ri[k] * gri;
+                    float glr = Pv[0][o + k] * lr + cr * rr + ci * ri, gli = -Pv[0][o + k] * li - cr * ri + ci * rr;
+                    float grr = cr * lr - ci * li + Pv[1][o + k] * rr, gri = -cr * li - ci * lr - Pv[1][o + k] * ri;
+                    sxx[k] += lr * glr - li * gli + rr * grr - ri * gri;
                 }
             }
             float den[K];
@@ -228,11 +289,14 @@ struct Aec {
             const float a2 = p.a * p.a, qn = (1 - a2) * p.q;
             for (int q = 0; q < P; q++) {
                 const size_t xo = size_t((head + q) % P) * K, o = size_t(q) * K;
-                const float *lr = &Xr[0][xo], *li = &Xi[0][xo], *rr = &Xr[1][xo], *ri = &Xi[1][xo];
+                const float *xlr = &Xr[0][xo], *xli = &Xi[0][xo], *xrr = &Xr[1][xo], *xri = &Xi[1][xo];
                 for (int k = 0; k < K; k++) {
+                    const float ml = m[0][k], mr = m[1][k];
+                    const float lr = xlr[k] * ml, li = xli[k] * ml, rr = xrr[k] * mr, ri = xri[k] * mr;
                     float pl = Pv[0][o + k], pr = Pv[1][o + k], cr = x2x2 ? Pcr[o + k] : 0, ci = x2x2 ? Pci[o + k] : 0;
-                    float glr = pl * lr[k] + cr * rr[k] + ci * ri[k], gli = -pl * li[k] - cr * ri[k] + ci * rr[k];
-                    float grr = cr * lr[k] - ci * li[k] + pr * rr[k], gri = -cr * li[k] - ci * lr[k] - pr * ri[k];
+                    // 鳴っていない側は、左右の相関を通した更新もしない（× 0）
+                    float glr = ml * (pl * lr + cr * rr + ci * ri), gli = ml * (-pl * li - cr * ri + ci * rr);
+                    float grr = mr * (cr * lr - ci * li + pr * rr), gri = mr * (-cr * li - ci * lr - pr * ri);
                     const float d = den[k], er = Er[k], ei = Ei[k];
                     // W += (g / den) · E
                     float wl_r = Wr[0][o + k] + d * (glr * er - gli * ei), wl_i = Wi[0][o + k] + d * (glr * ei + gli * er);
@@ -242,15 +306,16 @@ struct Aec {
                     pl = std::max(pl - h * (glr * glr + gli * gli), 0.0f);
                     pr = std::max(pr - h * (grr * grr + gri * gri), 0.0f);
                     cr -= h * (glr * grr + gli * gri); ci -= h * (gli * grr - glr * gri);
-                    pl = a2 * pl + qn * (wl_r * wl_r + wl_i * wl_i) + p.qfloor;
-                    pr = a2 * pr + qn * (wr_r * wr_r + wr_i * wr_i) + p.qfloor;
-                    cr *= a2; ci *= a2;
+                    const bool ul = ml > 0, ur = mr > 0; // 予測も、鳴っている所だけ
+                    if (ul) { pl = a2 * pl + qn * (wl_r * wl_r + wl_i * wl_i) + p.qfloor; wl_r *= p.a; wl_i *= p.a; }
+                    if (ur) { pr = a2 * pr + qn * (wr_r * wr_r + wr_i * wr_i) + p.qfloor; wr_r *= p.a; wr_i *= p.a; }
+                    if (ul && ur) { cr *= a2; ci *= a2; }
                     if (x2x2) { // 半正定値を保つ
                         float lim = 0.999f * pl * pr, c2 = cr * cr + ci * ci;
                         if (c2 > lim) { float sgn = sqrtf(lim / c2); cr *= sgn; ci *= sgn; }
                         Pcr[o + k] = cr; Pci[o + k] = ci;
                     }
-                    Wr[0][o + k] = p.a * wl_r; Wi[0][o + k] = p.a * wl_i; Wr[1][o + k] = p.a * wr_r; Wi[1][o + k] = p.a * wr_i;
+                    Wr[0][o + k] = wl_r; Wi[0][o + k] = wl_i; Wr[1][o + k] = wr_r; Wi[1][o + k] = wr_i;
                     Pv[0][o + k] = pl; Pv[1][o + k] = pr;
                 }
             }

@@ -284,6 +284,64 @@ final class DSPTests: XCTestCase {
         XCTAssertFalse(FilterStore.load(fresh, from: url))
     }
 
+    /// 音楽を止めて話している間（参照は無音、マイクは声と雑音）も、覚えたフィルターを保つ。
+    /// 再開した直後の減衰と、無音の後に保存して読み直した後の減衰が、無音を挟まない場合から落ちない。
+    /// 実測（最初の 1 秒の減衰）: 無音なし 50.9 dB、無音 20 秒の後 49.5 dB（係数を忘れ続ける処理では 36.0 dB）。
+    /// 読み直した後は 54.4 → 53.9 dB（同 31.4 dB）。
+    func testSilentReferenceKeepsFilter() {
+        var rng = RNG(state: 3)
+        let quiet = (Self.speech + Self.speech).map { $0 + 0.003 * rng.next() } // 声と -55 dBFS の雑音を 20 秒
+        let silence = [Float](repeating: 0, count: 2 * quiet.count)
+        func first(_ mic: [Float], _ out: [Float], at t: Double) -> Double { Self.dB(Self.power(mic, t + 0.2, t + 1.2)) - Self.dB(Self.power(out, t + 0.2, t + 1.2)) }
+
+        let straightMic = Self.stereoEcho + Self.stereoEcho
+        var before: [UInt8] = []
+        _ = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2, after: { before = Self.exported($0) })
+        let straight = first(straightMic, run(mic: straightMic, ref: Self.stereoReference + Self.stereoReference, ns: true, refChannels: 2), at: 10)
+
+        let gapMic = Self.stereoEcho + quiet + Self.stereoEcho
+        let resumed = first(gapMic, run(mic: gapMic, ref: Self.stereoReference + silence + Self.stereoReference, ns: true, refChannels: 2), at: 30)
+        var after: [UInt8] = []
+        _ = run(mic: Self.stereoEcho + quiet, ref: Self.stereoReference + silence, ns: true, refChannels: 2, after: { after = Self.exported($0) })
+        XCTAssertEqual(after.count, before.count)
+
+        func warm(_ state: [UInt8]) -> Double {
+            first(Self.stereoEcho, run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2,
+                                       before: { _ = sc_dsp_state_import($0, state, Int32(state.count)) }), at: 0)
+        }
+        let warmBefore = warm(before), warmAfter = warm(after)
+        print("silent reference: straight \(straight) dB, resumed \(resumed) dB, reloaded \(warmBefore) -> \(warmAfter) dB")
+        XCTAssertGreaterThan(resumed, straight - 4)
+        XCTAssertGreaterThan(warmAfter, warmBefore - 3)
+    }
+
+    /// 参照の遅れが変わった後（参照の取り方や出力の経路が変わった）の古いフィルターは、捨てて初回の状態から始める。
+    /// 持ち続けると、合い直すまでの 10 秒以上、初回より悪い。
+    /// 実測（3〜6 秒の減衰）: 初回 31.3 dB、古いフィルターを読んで 27.8 dB（1.2 秒で捨てる。持ち続けると 6.7 dB）。
+    func testStaleFilterIsDropped() {
+        var state: [UInt8] = []
+        _ = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2, after: { state = Self.exported($0) })
+        let moved = Array(Self.stereoEcho.dropFirst(960)) + [Float](repeating: 0, count: 960) // エコーが 20 ms 早く届く
+        func reduction(_ out: [Float]) -> Double { Self.dB(Self.power(moved, 3, 6)) - Self.dB(Self.power(out, 3, 6)) }
+        let cold = reduction(run(mic: moved, ref: Self.stereoReference, ns: true, refChannels: 2))
+        let warm = reduction(run(mic: moved, ref: Self.stereoReference, ns: true, refChannels: 2,
+                                 before: { XCTAssertEqual(sc_dsp_state_import($0, state, Int32(state.count)), 1) }))
+        print("stale filter: cold \(cold) dB, with the old filter \(warm) dB")
+        XCTAssertGreaterThan(warm, cold - 6)
+    }
+
+    /// 有限だが極端に大きい標本が入っても、状態が inf / NaN のまま残らない（その後も消え、音が出る）
+    func testHugeSamplesDoNotStick() {
+        var mic = Self.stereoEcho, ref = Self.stereoReference
+        for i in stride(from: 48000, to: 96000, by: 4801) { mic[i] = i % 2 == 0 ? 1e30 : -3e38; ref[2 * i] = 1e25; ref[2 * i + 3] = -3e38 }
+        let out = run(mic: mic, ref: ref, ns: true, refChannels: 2)
+        XCTAssertTrue(out.allSatisfy { $0.isFinite })
+        let reduction = Self.dB(Self.power(mic, 7, 10)) - Self.dB(Self.power(out, 7, 10))
+        print("after huge samples: \(reduction) dB, level \(Self.dB(Self.power(out, 7, 10))) dBFS")
+        XCTAssertGreaterThan(reduction, 41) // 実測 44.2 dB（入力を抑えないと NaN）
+        XCTAssertGreaterThan(Self.power(out, 7, 10), 0) // 無音のまま固まっていない
+    }
+
     /// スピーカーの音量を途中で +12 dB にしても（参照は変わらず、エコーだけ 4 倍）、5 秒後には消えている。
     /// 実測 34.5 dB。
     func testVolumeStepRecovers() {

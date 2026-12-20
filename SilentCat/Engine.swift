@@ -53,6 +53,8 @@ final class Engine: ObservableObject {
     private var pending: DispatchWorkItem?
     private var forceNext = false
     private var retry: DispatchWorkItem?
+    private var sleeping = false // スリープの前に止めてから復帰するまで。この間は作らない
+    private var sleepTimeout: DispatchWorkItem?
     // 自分が作った集約デバイスと tap の UID。壊す前に、番号がまだ自分のものかを確かめるのに使う
     private var aggregateUID: String?
     private var tapUID: String?
@@ -95,16 +97,11 @@ final class Engine: ObservableObject {
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
-        ) { [weak self] _ in self?.refresh() }
+        ) { [weak self] _ in self?.control.async { self?.wake() } }
         // スリープの前に止めて、覚えたフィルターを書く（復帰の通知で作り直す）
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: nil
-        ) { [weak self] _ in
-            self?.control.sync {
-                self?.teardown()
-                self?.last = nil
-            }
-        }
+        ) { [weak self] _ in self?.control.sync { self?.sleep() } }
         // 初回はここで確認画面が出る。答えが出たら作り直す
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in self?.refresh() }
     }
@@ -115,6 +112,7 @@ final class Engine: ObservableObject {
         control.sync {
             pending?.cancel()
             retry?.cancel()
+            sleepTimeout?.cancel()
             teardown()
             (watches + [virtualMicWatch?.remove, micWatch?.remove, outputWatch?.remove].compactMap { $0 }).forEach { $0() }
             watches = []
@@ -124,7 +122,30 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// 材料が同じでも作り直す（スリープからの復帰、権限の変化）。
+    /// スリープの前に止める。止めた後に届く HAL の通知・予約済みの処理・試し直しでは作り直さない（evaluate の入口で見る）。
+    private func sleep() {
+        sleeping = true
+        pending?.cancel()
+        retry?.cancel()
+        retry = nil
+        teardown()
+        // 復帰の通知が来なかったときに止まったままにしない。この時計はスリープ中は進まないので、起きている時間で 60 秒。
+        // スリープの通知の後は、遅くとも 30 秒ほどでスリープに入る。起きたまま 60 秒たったなら、もうスリープの途中ではない
+        sleepTimeout?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.wake() }
+        sleepTimeout = item
+        control.asyncAfter(deadline: .now() + 60, execute: item)
+    }
+
+    /// 復帰で 1 回だけ作り直す。
+    private func wake() {
+        sleeping = false
+        sleepTimeout?.cancel()
+        sleepTimeout = nil
+        schedule(force: true)
+    }
+
+    /// 材料が同じでも作り直す（権限の変化）。
     private func refresh() {
         control.async { self.schedule(force: true) }
     }
@@ -164,6 +185,7 @@ final class Engine: ObservableObject {
     }
 
     private func evaluate(force: Bool = false) {
+        if sleeping { return }
         let want = readInputs()
         watch(&virtualMicWatch, want.virtualMic, kAudioDevicePropertyDeviceIsRunningSomewhere)
         watch(&micWatch, want.mic, kAudioDevicePropertyNominalSampleRate)
