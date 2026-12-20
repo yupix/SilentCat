@@ -315,6 +315,58 @@ final class DSPTests: XCTestCase {
         XCTAssertGreaterThan(warmAfter, warmBefore - 3)
     }
 
+    /// 通話相手の声だけがスピーカーから鳴り続けた後（参照は帯域が偏り、間が空く。マイクには手元の声と雑音も入る）も、
+    /// 音楽で覚えたフィルターを失わない。音楽を再開した 1〜3 秒後の減衰と、声だけの間に保存して読み直した直後の減衰が、
+    /// 声を挟まない場合から落ちない。左だけで覚えた保存や、音量を 18 dB 下げた後の読み込みも、初回より悪くならない。
+    /// 実測: 再開の後 60.8 dB（挟まない場合 60.5 dB。覚えた応答を持たない処理では 51.9 dB）、読み直し 59.8 → 60.3 dB（同 36.5 dB）。
+    /// 左だけの保存を読んだ 2〜5 秒後 42.4 dB（初回 25.9 dB、同 13.8 dB）。音量 -18 dB の最初の 1 秒 60.3 dB（初回 8.2 dB、同 7.1 dB）
+    func testNarrowReferenceKeepsFilter() {
+        var rng = RNG(state: 5)
+        let gain = Float((Self.power(Self.stereoEcho, 2, 8) / Self.power(zip(Self.echo(of: Self.left), Self.echo(of: Self.right, seed: 11)).map { $0 + 0.7 * $1 }, 2, 8)).squareRoot())
+        let far1 = Self.speech, near1 = Array(Self.speech[(5 * Self.fs)...] + Self.speech[..<(5 * Self.fs)]) // 相手と手元が交互に話す
+        let farEcho1 = zip(Self.echo(of: far1), Self.echo(of: far1, seed: 11)).map { gain * ($0 + 0.7 * $1) }
+        var far: [Float] = [], talk: [Float] = []
+        for _ in 0..<6 { far += far1.flatMap { [$0, $0] }; talk += zip(farEcho1, near1).map { $0 + $1 + 0.003 * rng.next() } } // 60 秒
+        func at(_ mic: [Float], _ out: [Float], _ a: Double, _ b: Double) -> Double { Self.dB(Self.power(mic, a, b)) - Self.dB(Self.power(out, a, b)) }
+        let music2 = Self.stereoEcho + Self.stereoEcho, ref2 = Self.stereoReference + Self.stereoReference
+
+        var before: [UInt8] = [], after: [UInt8] = []
+        let straightMic = music2 + Self.stereoEcho
+        let straight = at(straightMic, run(mic: straightMic, ref: ref2 + Self.stereoReference, ns: true, refChannels: 2), 21.2, 23)
+        _ = run(mic: music2, ref: ref2, ns: true, refChannels: 2, after: { before = Self.exported($0) })
+        let mic = music2 + talk + Self.stereoEcho
+        let resumed = at(mic, run(mic: mic, ref: ref2 + far + Self.stereoReference, ns: true, refChannels: 2), 81.2, 83)
+        _ = run(mic: music2 + talk, ref: ref2 + far, ns: true, refChannels: 2, after: { after = Self.exported($0) })
+        XCTAssertEqual(after.count, before.count)
+
+        func warm(_ state: [UInt8], _ mic: [Float] = Self.stereoEcho) -> Double {
+            at(mic, run(mic: mic, ref: Self.stereoReference, ns: true, refChannels: 2,
+                        before: { if !state.isEmpty { _ = sc_dsp_state_import($0, state, Int32(state.count)) } }), 0.2, 1.2)
+        }
+        let warmBefore = warm(before), warmAfter = warm(after)
+        print("narrow reference: straight \(straight) dB, resumed \(resumed) dB, reloaded \(warmBefore) -> \(warmAfter) dB")
+        XCTAssertGreaterThan(resumed, straight - 4)
+        XCTAssertGreaterThan(warmAfter, warmBefore - 3)
+
+        // 左だけで覚えた保存: 右は覚えていないので、初回と同じ速さで覚える（左の大きさを基準に右を「覚えた」と扱うと遅い）
+        var leftOnly: [UInt8] = []
+        let onlyLeft = Self.stereoReference.enumerated().map { $0.offset % 2 == 0 ? $0.element : 0 }
+        let leftEcho = Self.echo(of: Self.left).map { gain * $0 }
+        _ = run(mic: leftEcho + leftEcho, ref: onlyLeft + onlyLeft, ns: true, refChannels: 2, after: { leftOnly = Self.exported($0) })
+        XCTAssertFalse(leftOnly.isEmpty)
+        func later(_ state: [UInt8]) -> Double {
+            at(Self.stereoEcho, run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: true, refChannels: 2,
+                                    before: { if !state.isEmpty { _ = sc_dsp_state_import($0, state, Int32(state.count)) } }), 2, 5)
+        }
+        let coldLater = later([]), leftLater = later(leftOnly)
+        // 音量を 18 dB 下げた後: 大きすぎるフィルターを捨てずに、大きさを合わせる
+        let quietMic = Self.stereoEcho.map { $0 * 0.125 }
+        let coldQuiet = warm([], quietMic), warmQuiet = warm(before, quietMic)
+        print("left-only save: cold \(coldLater) dB, loaded \(leftLater) dB; volume -18 dB: cold \(coldQuiet) dB, loaded \(warmQuiet) dB")
+        XCTAssertGreaterThan(leftLater, coldLater - 1)
+        XCTAssertGreaterThan(warmQuiet, coldQuiet + 6)
+    }
+
     /// 参照の遅れが変わった後（参照の取り方や出力の経路が変わった）の古いフィルターは、捨てて初回の状態から始める。
     /// 持ち続けると、合い直すまでの 10 秒以上、初回より悪い。
     /// 実測（3〜6 秒の減衰）: 初回 31.3 dB、古いフィルターを読んで 27.8 dB（1.2 秒で捨てる。持ち続けると 6.7 dB）。

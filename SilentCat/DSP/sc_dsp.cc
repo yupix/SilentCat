@@ -42,6 +42,7 @@ struct Params {
     float inst = 1.0f;       // 近端パワーに瞬時値を混ぜる（1 = max(平滑, 瞬時)）
     float rm = 1.0f;         // 分母と分散の更新に掛ける係数（ブロック長 / FFT 長）
     float xch = 1;           // 1 = 左右の誤差の相関も持つ（区画・周波数ごとに 2×2）
+    float rescale = 0.04f;   // 読んだフィルターの大きさを合わせ直す条件: エコーの推定が説明するマイクのパワーの割合（0 = 合わせ直さない）
     float constrain = 2;     // 1 回に拘束をかける区画の数（0 = 拘束なし）
     float refmin = 1e-7f;    // 参照の履歴のパワー（1 標本あたり）がこれ（白色で -70 dBFS 相当）以下の周波数は、観測が無いとみて係数と誤差分散を保つ。
                              // 窓を掛けたスペクトルで見る（掛けないと、鳴っている帯域からの漏れが -40〜-50 dB あり、鳴っていない帯域も鳴って見える）
@@ -96,6 +97,17 @@ struct Aec {
     Fft fft, fft2;
     // 線形
     std::vector<float> xbuf[2], Xr[2], Xi[2], Wr[2], Wi[2], Pv[2], Pcr, Pci; // X は [区画][K] の輪。Pc は左右の相関
+    // 覚えた応答: 参照が広い帯域（半分以上の周波数）で鳴っている間の係数を、2 秒の平均で追ったもの。
+    // 狭い参照（通話相手の声・純音・低域だけ）が続くと、鳴っている周波数の係数は、その音で決まる向き以外を忘れていく
+    // （拘束を通して隣の周波数も崩れる）。広い帯域の音が戻ったとき、覚えた応答のほうがよく引けるなら、そちらに戻す
+    std::vector<float> Mr[2], Mi[2];
+    int narrow = 0, wideRun = 0; // 広い帯域で鳴っていない回・鳴っている回が続いた数
+    int trial = 0;               // 覚えた応答と今の係数を比べている残りの回数
+    double gc = 0, gy = 0, gd = 0; // 読んでからの、エコーの推定とマイクの積・それぞれのパワーの合計
+    bool rescaled = true;          // 大きさを合わせ直した（読むまでは、合わせない）
+    double tm = 0, tw = 0;       // 同、それぞれの誤差のパワーの合計
+    long mtrained = 0;           // 覚えた応答が追った回数
+    static constexpr int kNarrow = 2 * 48000 / B, kTrial = 47; // 2 秒、0.25 秒
     std::vector<float> bh, Xh[2]; // 窓を掛けた参照のパワー（X と同じ輪）。どの周波数が鳴っているかを見るだけに使う
     int head = 0, cons = 0;
     std::vector<float> Yr, Yi, Er, Ei, psi, tmp, tmp2, sxx;
@@ -119,6 +131,7 @@ struct Aec {
             xbuf[c].assign(N, 0);
             Xr[c].assign(size_t(P) * K, 0); Xi[c].assign(size_t(P) * K, 0);
             Wr[c].assign(size_t(P) * K, 0); Wi[c].assign(size_t(P) * K, 0);
+            Mr[c].assign(size_t(P) * K, 0); Mi[c].assign(size_t(P) * K, 0);
             Pv[c].assign(size_t(P) * K, p.p0);
             Xh[c].assign(size_t(P) * K, 0);
         }
@@ -147,11 +160,30 @@ struct Aec {
     // 学習が足りない・発散の見張りが働いた直後・中身が有限でないときは書かない（前の良い保存を上書きしないように）
     bool save(char *o) const {
         if (trained < kMinTrained || !adapted) return false;
-        for (int c = 0; c < 2; c++) if (!sane(Wr[c].data(), Wr[c].size()) || !sane(Wi[c].data(), Wi[c].size())) return false;
+        // 狭い参照のまま終わったとき（通話相手の声だけが続いた後など）は、崩れた今の係数ではなく、覚えた応答を書く
+        const bool memory = wideRun == 0 && narrow >= kNarrow && mtrained >= kMinTrained;
+        const std::vector<float> *wr = memory ? Mr : Wr, *wi = memory ? Mi : Wi;
+        for (int c = 0; c < 2; c++) if (!sane(wr[c].data(), wr[c].size()) || !sane(wi[c].data(), wi[c].size())) return false;
         int h[3] = {kStateVersion, P, K};
         memcpy(o, h, sizeof h); o += sizeof h;
-        for (int c = 0; c < 2; c++) for (auto *v : {&Wr[c], &Wi[c]}) { memcpy(o, v->data(), sizeof(float) * v->size()); o += sizeof(float) * v->size(); }
+        for (int c = 0; c < 2; c++) for (auto *v : {&wr[c], &wi[c]}) { memcpy(o, v->data(), sizeof(float) * v->size()); o += sizeof(float) * v->size(); }
         return true;
+    }
+    // 係数を外から入れた（読んだ・覚えた応答に戻した）後の誤差分散
+    void warm() {
+        const size_t m = size_t(P) * K;
+        float pk[2][K] = {}, top = 0;
+        for (int c = 0; c < 2; c++) {
+            // 形は合っているが大きさは違うかもしれない、として始める（音量が変わっていても 1〜2 秒で合い直す）
+            for (size_t i = 0; i < m; i++) Pv[c][i] = p.pwarm + p.pwrel * (Wr[c][i] * Wr[c][i] + Wi[c][i] * Wi[c][i]);
+            for (int q = 0; q < P; q++) for (int k = 0; k < K; k++) pk[c][k] += Pv[c][size_t(q) * K + k] - p.pwarm;
+            for (int k = 0; k < K; k++) top = std::max(top, pk[c][k]);
+        }
+        // 参照が鳴らなかった所（声だけを流して覚えた保存の高域、片側だけで覚えた保存の反対側）は係数が 0 に近い。
+        // そこを小さい誤差分散で始めると、初回より遅い。基準は左右をまたいだ最大
+        for (int c = 0; c < 2; c++)
+            for (int k = 0; k < K; k++) if (pk[c][k] < p.pwnone * top) for (int q = 0; q < P; q++) Pv[c][size_t(q) * K + k] = p.p0;
+        std::fill(Pcr.begin(), Pcr.end(), 0.0f); std::fill(Pci.begin(), Pci.end(), 0.0f);
     }
     // 版・大きさ・中身が合わなければ、何も変えずに false
     bool load(const char *in, size_t n) {
@@ -165,19 +197,30 @@ struct Aec {
         if (!sane(w.data(), w.size())) return false;
         for (int c = 0; c < 2; c++) {
             memcpy(Wr[c].data(), &w[(2 * c) * m], sizeof(float) * m); memcpy(Wi[c].data(), &w[(2 * c + 1) * m], sizeof(float) * m);
-            // 形は合っているが大きさは違うかもしれない、として始める（音量が変わっていても 1〜2 秒で合い直す）
-            for (size_t i = 0; i < m; i++) Pv[c][i] = p.pwarm + p.pwrel * (Wr[c][i] * Wr[c][i] + Wi[c][i] * Wi[c][i]);
-            // 参照が鳴らなかった帯域（声だけを流して覚えた保存の高域など）は係数が 0 に近い。そこを小さい誤差分散で始めると、初回より遅い
-            float pk[K] = {}, top = 0;
-            for (int q = 0; q < P; q++) for (int k = 0; k < K; k++) pk[k] += Pv[c][size_t(q) * K + k] - p.pwarm;
-            for (int k = 0; k < K; k++) top = std::max(top, pk[k]);
-            for (int k = 0; k < K; k++) if (pk[k] < p.pwnone * top) for (int q = 0; q < P; q++) Pv[c][size_t(q) * K + k] = p.p0;
+            Mr[c] = Wr[c]; Mi[c] = Wi[c];
         }
-        std::fill(Pcr.begin(), Pcr.end(), 0.0f); std::fill(Pci.begin(), Pci.end(), 0.0f);
+        warm();
+        mtrained = kMinTrained; narrow = wideRun = trial = 0;
+        gc = gy = gd = 0; rescaled = false;
         trained = kMinTrained; // 読んだものは、学習済みとして扱う（書き出すのは、この後に参照が鳴ってから）
         adapted = false;
         probe = long(p.probe * 48000 / B); pe = pd = py = 0;
         return true;
+    }
+
+    // エコーの推定（tmp の後ろ半分に B フレーム）
+    void estimate(const std::vector<float> *w_r, const std::vector<float> *w_i) {
+        std::fill(Yr.begin(), Yr.end(), 0.0f); std::fill(Yi.begin(), Yi.end(), 0.0f);
+        for (int c = 0; c < 2; c++)
+            for (int q = 0; q < P; q++) {
+                const float *xr = &Xr[c][size_t((head + q) % P) * K], *xi = &Xi[c][size_t((head + q) % P) * K];
+                const float *wr = &w_r[c][size_t(q) * K], *wi = &w_i[c][size_t(q) * K];
+                for (int k = 0; k < K; k++) {
+                    Yr[k] += wr[k] * xr[k] - wi[k] * xi[k];
+                    Yi[k] += wr[k] * xi[k] + wi[k] * xr[k];
+                }
+            }
+        fft.inv(Yr.data(), Yi.data(), tmp.data());
     }
 
     // mic・refL・refR は B フレーム。out に B フレーム（N2 - B フレーム = 16 ms 遅れた音）
@@ -205,27 +248,51 @@ struct Aec {
             float *xh = &Xh[c][size_t(head) * K];
             for (int k = 0; k < K; k++) xh[k] = Er[k] * Er[k] + Ei[k] * Ei[k];
         }
-        // エコーの推定
-        std::fill(Yr.begin(), Yr.end(), 0.0f); std::fill(Yi.begin(), Yi.end(), 0.0f);
-        for (int c = 0; c < 2; c++)
-            for (int q = 0; q < P; q++) {
-                const float *xr = &Xr[c][size_t((head + q) % P) * K], *xi = &Xi[c][size_t((head + q) % P) * K];
-                const float *wr = &Wr[c][size_t(q) * K], *wi = &Wi[c][size_t(q) * K];
-                for (int k = 0; k < K; k++) {
-                    Yr[k] += wr[k] * xr[k] - wi[k] * xi[k];
-                    Yi[k] += wr[k] * xi[k] + wi[k] * xr[k];
+        // 参照が鳴っている所（左右・周波数ごと）
+        float m[2][K] = {};
+        int wide = 0;
+        if (live[0] || live[1]) {
+            for (int c = 0; c < 2; c++) {
+                float xp[K] = {};
+                for (int q = 0; q < P; q++) {
+                    const float *xh = &Xh[c][size_t(q) * K];
+                    for (int k = 0; k < K; k++) xp[k] += xh[k];
                 }
+                const float thr = p.refmin * 0.258f * N * P; // 0.258 = 窓の 2 乗の平均
+                for (int k = 0; k < K; k++) m[c][k] = live[c] && xp[k] > thr ? 1.0f : 0.0f;
             }
-        fft.inv(Yr.data(), Yi.data(), tmp.data());
+            for (int k = 0; k < K; k++) wide += m[0][k] + m[1][k] > 0;
+        }
+        // 広い帯域の音が戻ったら、覚えた応答と今の係数を 0.25 秒比べる
+        if (refActive && wide >= K / 2) {
+            if (wideRun++ == 0 && narrow >= kNarrow && mtrained >= kMinTrained && trial == 0) { trial = kTrial; tm = tw = 0; }
+            if (wideRun >= kTrial) narrow = 0;
+        } else {
+            wideRun = 0;
+            if (narrow < kNarrow) narrow++;
+        }
+        double em = 0;
+        if (trial > 0 && refActive) {
+            estimate(Mr, Mi);
+            for (int i = 0; i < B; i++) { const double v = mic[i] - tmp[B + i]; em += v * v; }
+        }
+        estimate(Wr, Wi);
         float *y = tmp.data() + B; // 後ろ半分が有効
         float e[B];
         double ee = 0, dd = 0;
-        double yy = 0;
-        for (int i = 0; i < B; i++) { e[i] = mic[i] - y[i]; ee += double(e[i]) * e[i]; dd += double(mic[i]) * mic[i]; yy += double(y[i]) * y[i]; }
+        double yy = 0, yd = 0;
+        for (int i = 0; i < B; i++) { e[i] = mic[i] - y[i]; ee += double(e[i]) * e[i]; dd += double(mic[i]) * mic[i]; yy += double(y[i]) * y[i]; yd += double(y[i]) * mic[i]; }
         float yk[B];
         memcpy(yk, y, sizeof yk);
         // 発散の見張り: 誤差がマイクより大きい状態が続いたら捨ててやり直す
         see = 0.98 * see + 0.02 * ee; sdd = 0.98 * sdd + 0.02 * dd;
+        if (trial > 0 && refActive) {
+            tm += em; tw += ee;
+            if (--trial == 0 && tm < 0.5 * tw) { // 覚えた応答のほうが 3 dB 以上よく引ける
+                for (int c = 0; c < 2; c++) { memcpy(Wr[c].data(), Mr[c].data(), sizeof(float) * Wr[c].size()); memcpy(Wi[c].data(), Mi[c].data(), sizeof(float) * Wi[c].size()); }
+                warm();
+            }
+        }
         // 読んだフィルターを試す。合っていれば 誤差 ≈ マイク − エコーの推定、まるで合っていなければ 誤差 ≈ マイク + エコーの推定
         // （パワー。声はエコーの推定と相関が無いので、重なっていても同じ）。後者に近ければ捨てる: 参照の遅れが変わった後の
         // フィルターは、持ち続けると 10 秒以上、初回より悪い。響きや音量だけが変わったものは前者に近く、持ち続けたほうが良い。
@@ -236,30 +303,35 @@ struct Aec {
         if (probe > 0 && refActive && age >= P) { probe--; pe += ee; pd += dd; py += yy; }
         const long probed = probeLen - probe;
         const bool stale = probe > 0 && probed >= 47 && pe > pd + (probed >= 188 ? p.probeslow : p.probelim) * py;
-        if (!std::isfinite(ee) || stale || (see > 4 * sdd && sdd > 1e-9)) {
-            for (int c = 0; c < 2; c++) { std::fill(Wr[c].begin(), Wr[c].end(), 0.0f); std::fill(Wi[c].begin(), Wi[c].end(), 0.0f); std::fill(Pv[c].begin(), Pv[c].end(), p.p0); }
+        // 読んだフィルターが大きすぎる（覚えたときより音量を 10 dB 以上下げた）と、すぐに発散の見張りにかかる。形は合っているので、
+        // 捨てずに大きさだけを合わせる（1 回だけ）。形が合っているかは、エコーの推定がマイクのパワーをどれだけ説明するかで見る
+        // （見張りにかかるのは読んで 0.05 秒ほど後で、参照の履歴がまだ埋まっていないので、合っていても 1 割ほど。合っていなければ捨てる）
+        if (probe > 0 && !rescaled && refActive) { gc += yd; gy += yy; gd += dd; }
+        bool wdog = see > 4 * sdd && sdd > 1e-9;
+        if (wdog && p.rescale > 0 && probe > 0 && !rescaled && std::isfinite(ee) && gc > 0 && gc * gc > p.rescale * gy * gd) {
+            const float g = float(gc / gy);
+            for (int c = 0; c < 2; c++) {
+                vDSP_vsmul(Wr[c].data(), 1, &g, Wr[c].data(), 1, Wr[c].size()); vDSP_vsmul(Wi[c].data(), 1, &g, Wi[c].data(), 1, Wi[c].size());
+                Mr[c] = Wr[c]; Mi[c] = Wi[c];
+            }
+            warm();
+            for (int i = 0; i < B; i++) { yk[i] *= g; e[i] = mic[i] - yk[i]; }
+            rescaled = true; wdog = false;
+            see = sdd = 0; pe = pd = py = 0; probe = probeLen;
+        }
+        if (!std::isfinite(ee) || stale || wdog) {
+            for (int c = 0; c < 2; c++) { std::fill(Wr[c].begin(), Wr[c].end(), 0.0f); std::fill(Wi[c].begin(), Wi[c].end(), 0.0f); std::fill(Pv[c].begin(), Pv[c].end(), p.p0); std::fill(Mr[c].begin(), Mr[c].end(), 0.0f); std::fill(Mi[c].begin(), Mi[c].end(), 0.0f); }
             std::fill(Pcr.begin(), Pcr.end(), 0.0f); std::fill(Pci.begin(), Pci.end(), 0.0f);
             std::fill(psi.begin(), psi.end(), 0.0f);
             see = sdd = 0;
-            trained = 0; probe = 0;
+            trained = 0; probe = 0; mtrained = 0; trial = 0;
             memcpy(e, mic, sizeof e); memset(yk, 0, sizeof yk);
         } else if (live[0] || live[1]) {
+            if (refActive && wide >= K / 8) { trained++; adapted = true; }
             // 参照が鳴っている所（左右・周波数ごと）だけを更新する。鳴っていない所は、係数も誤差分散もそのまま保つ。
             // 理由: 観測が無いまま予測（係数を a 倍にして忘れ、誤差分散を増やす）だけを続けると、係数が 1 秒に 0.33 dB ずつ消える。
             // ごく小さい参照で更新を続けると、声と雑音に合わせて係数が動く。誤差分散を増やしておくと、再開の最初の音で係数が大きく動く
             // （声と重なると乱れる）。保っておけば、音楽が続いていたときと同じ速さで合い直す
-            float m[2][K];
-            for (int c = 0; c < 2; c++) {
-                float xp[K] = {};
-                for (int q = 0; q < P; q++) {
-                    const float *xh = &Xh[c][size_t(q) * K];
-                    for (int k = 0; k < K; k++) xp[k] += xh[k];
-                }
-                const float thr = p.refmin * 0.258f * N * P; // 0.258 = 窓の 2 乗の平均
-                for (int k = 0; k < K; k++) m[c][k] = live[c] && xp[k] > thr ? 1.0f : 0.0f;
-            }
-            int wide = 0;
-            for (int k = 0; k < K; k++) wide += m[0][k] + m[1][k] > 0;
             if (refActive && wide >= K / 8) { trained++; adapted = true; }
             // カルマンの更新
             memset(tmp2.data(), 0, sizeof(float) * B);
@@ -287,6 +359,9 @@ struct Aec {
                 den[k] = 1.0f / (p.rm * std::max(sxx[k], 0.0f) + s + 1e-10f);
             }
             const float a2 = p.a * p.a, qn = (1 - a2) * p.q;
+            const bool memUpd = wideRun >= 2 * kTrial && trial == 0; // 広い帯域で 0.5 秒続いてから追う
+            const float mb = B / (2.0f * 48000);
+            if (memUpd) mtrained++;
             for (int q = 0; q < P; q++) {
                 const size_t xo = size_t((head + q) % P) * K, o = size_t(q) * K;
                 const float *xlr = &Xr[0][xo], *xli = &Xi[0][xo], *xrr = &Xr[1][xo], *xri = &Xi[1][xo];
@@ -309,6 +384,10 @@ struct Aec {
                     const bool ul = ml > 0, ur = mr > 0; // 予測も、鳴っている所だけ
                     if (ul) { pl = a2 * pl + qn * (wl_r * wl_r + wl_i * wl_i) + p.qfloor; wl_r *= p.a; wl_i *= p.a; }
                     if (ur) { pr = a2 * pr + qn * (wr_r * wr_r + wr_i * wr_i) + p.qfloor; wr_r *= p.a; wr_i *= p.a; }
+                    if (memUpd) {
+                        if (ul) { Mr[0][o + k] += mb * (wl_r - Mr[0][o + k]); Mi[0][o + k] += mb * (wl_i - Mi[0][o + k]); }
+                        if (ur) { Mr[1][o + k] += mb * (wr_r - Mr[1][o + k]); Mi[1][o + k] += mb * (wr_i - Mi[1][o + k]); }
+                    }
                     if (ul && ur) { cr *= a2; ci *= a2; }
                     if (x2x2) { // 半正定値を保つ
                         float lim = 0.999f * pl * pr, c2 = cr * cr + ci * ci;
