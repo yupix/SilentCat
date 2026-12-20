@@ -13,16 +13,22 @@
 
 namespace {
 
-// AEC3 の調整値はここだけ。既定のままだと、音楽が声より大きいダブルトークで声が 16 dB 痩せる。
+// AEC3 の調整値はここだけ。声が残ることを優先し、音楽が少し残る側に倒してある。
+// 既定のままだと、音楽が声より大きいダブルトークで声がほぼ消える（抑圧のしきい値が低く、
+// 線形フィルターが引けたぶんを最大でも 6 dB（高域は 1.8 dB）までしか信じないため）。
 webrtc::EchoCanceller3Config TunedConfig() {
     typedef webrtc::EchoCanceller3Config::Suppressor::MaskingThresholds Mask;
     webrtc::EchoCanceller3Config c;
     c.filter.refined.length_blocks = 30;
     c.filter.coarse.length_blocks = 30;
-    c.suppressor.normal_tuning.mask_lf = Mask(2.4f, 3.2f, 0.3f);
-    c.suppressor.normal_tuning.mask_hf = Mask(0.56f, 0.8f, 0.3f);
-    c.suppressor.nearend_tuning.mask_lf = Mask(8.72f, 8.8f, 0.3f);
-    c.suppressor.nearend_tuning.mask_hf = Mask(0.8f, 2.4f, 0.3f);
+    // 線形フィルターの効き（ERLE）の見積もりの上限。既定は低域 4・高域 1.5
+    c.erle.max_l = 16.0f;
+    c.erle.max_h = 16.0f;
+    // 抑圧のしきい値は既定の 16 倍（大きいほど声を残し、音楽も残る）
+    c.suppressor.normal_tuning.mask_lf = Mask(4.8f, 6.4f, 0.3f);
+    c.suppressor.normal_tuning.mask_hf = Mask(1.12f, 1.6f, 0.3f);
+    c.suppressor.nearend_tuning.mask_lf = Mask(17.44f, 17.6f, 0.3f);
+    c.suppressor.nearend_tuning.mask_hf = Mask(1.6f, 4.8f, 0.3f);
     auto &d = c.suppressor.dominant_nearend_detection;
     d.enr_threshold = 1.0f;
     d.snr_threshold = 10.0f;
@@ -31,9 +37,17 @@ webrtc::EchoCanceller3Config TunedConfig() {
     return c;
 }
 
+// オフラインの調整の道具は、ここを差し替えて同じ処理を別の値で回す。製品では TunedConfig()
+#ifndef SC_AEC3_CONFIG
+#define SC_AEC3_CONFIG TunedConfig()
+#endif
+#ifndef SC_REF_MONO
+#define SC_REF_MONO false
+#endif
+
 struct TunedAec3 : webrtc::EchoControlFactory {
     std::unique_ptr<webrtc::EchoControl> Create(int rate, int render_channels, int capture_channels) override {
-        return std::make_unique<webrtc::EchoCanceller3>(TunedConfig(), std::nullopt, rate, render_channels,
+        return std::make_unique<webrtc::EchoCanceller3>(SC_AEC3_CONFIG, std::nullopt, rate, render_channels,
                                                         capture_channels);
     }
 };
@@ -45,7 +59,7 @@ constexpr int64_t kRing = 16384; // フレーム。2 のべき（48 kHz で約 3
 struct sc_dsp {
     rtc::scoped_refptr<webrtc::AudioProcessing> apm;
     int frame = 0;               // 10 ms のフレーム数
-    std::vector<float> mic, ref; // 収音側のスレッドだけが触る
+    std::vector<float> mic, ref[2]; // 収音側のスレッドだけが触る。ref は左・右
     int fill = 0;
 
     // リング: 書き手は収音側、読み手は出力側。それぞれ自分の位置だけを書き、未読の場所は上書きしない。
@@ -63,9 +77,10 @@ struct sc_dsp {
     }
     void process(bool bypass) {
         if (!bypass) {
-            webrtc::StreamConfig cfg(frame * 100, 1);
-            float *r = ref.data(), *m = mic.data();
-            bool ok = apm->ProcessReverseStream(&r, cfg, cfg, &r) == 0;
+            // 参照は左右を別々に渡す。左右のスピーカーからマイクまでの道は違うので、平均した 1 本では左右の差の成分を引けない
+            webrtc::StreamConfig cfg(frame * 100, 1), stereo(frame * 100, 2);
+            float *r[2] = {ref[0].data(), ref[1].data()}, *m = mic.data();
+            bool ok = apm->ProcessReverseStream(r, stereo, stereo, r) == 0;
             apm->set_stream_delay_ms(0);
             ok = apm->ProcessStream(&m, cfg, cfg, &m) == 0 && ok;
             if (!ok) std::fill(mic.begin(), mic.end(), 0.0f); // 失敗したフレームは無音（未処理の音を流さない）
@@ -79,13 +94,15 @@ sc_dsp *sc_dsp_create(int sample_rate, int noise_suppression) {
     auto dsp = std::make_unique<sc_dsp>();
     dsp->frame = sample_rate / 100;
     dsp->mic.assign(dsp->frame, 0);
-    dsp->ref.assign(dsp->frame, 0);
+    dsp->ref[0].assign(dsp->frame, 0);
+    dsp->ref[1].assign(dsp->frame, 0);
 
     webrtc::AudioProcessingBuilder builder;
     builder.SetEchoControlFactory(std::make_unique<TunedAec3>());
     dsp->apm = builder.Create();
     if (!dsp->apm) return nullptr;
     webrtc::AudioProcessing::Config c;
+    c.pipeline.multi_channel_render = true; // 既定だと、参照は AEC の手前でモノに混ぜられる
     c.echo_canceller.enabled = true;
     c.echo_canceller.mobile_mode = false;
     c.high_pass_filter.enabled = true;
@@ -104,10 +121,10 @@ void sc_dsp_capture(sc_dsp *dsp, const float *mic, int mic_channels, const float
     if (!dsp || !mic || mic_channels < 1 || frames < 0) return;
     if (!ref) ref_channels = 0;
     for (int i = 0; i < frames; i++) {
-        float r = 0;
-        for (int c = 0; c < ref_channels; c++) r += ref[i * ref_channels + c];
         dsp->mic[dsp->fill] = mic[i * mic_channels];
-        dsp->ref[dsp->fill] = ref_channels > 0 ? r / ref_channels : 0;
+        dsp->ref[0][dsp->fill] = ref_channels > 0 ? ref[i * ref_channels] : 0;
+        dsp->ref[1][dsp->fill] = ref_channels > 1 ? ref[i * ref_channels + 1] : dsp->ref[0][dsp->fill];
+        if (SC_REF_MONO) dsp->ref[0][dsp->fill] = dsp->ref[1][dsp->fill] = 0.5f * (dsp->ref[0][dsp->fill] + dsp->ref[1][dsp->fill]);
         if (++dsp->fill == dsp->frame) {
             dsp->fill = 0;
             dsp->process(bypass != 0);

@@ -95,6 +95,13 @@ int main() {
         put(*l, 480, 50 * ms); // 書き手が戻れば、合わせ直して続く
         assert(isRun(get(*l, 2400, 480, 50 * ms), total - 960 - 480));
     }
+    { // 7. 書く間隔が 15 ms より長いだけの書き手を、止まったと見ない（追いついたら合わせ直して続く）
+        auto l = std::make_unique<Loop>(); total = 0;
+        put(*l, 4800, 0);
+        assert(isRun(get(*l, 0, 480, 0), 3360));
+        put(*l, 480, 10 * ms);                                            // 前の読みのあとで書き位置が進んでいる
+        assert(isRun(get(*l, 2400, 480, 30 * ms), total - 960 - 480));    // 最後の書き込みから 20 ms。追いついても無音にしない
+    }
     puts("loop_test: ok");
     return 0;
 }

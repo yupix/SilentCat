@@ -53,7 +53,8 @@ final class Engine: ObservableObject {
     private var pending: DispatchWorkItem?
     private var forceNext = false
     private var retry: DispatchWorkItem?
-    private var serverRestarted = false
+    private var generation = 0      // coreaudiod が再起動した回数
+    private var builtGeneration = 0 // tap と集約デバイスを作ったときの generation
     private var watches: [() -> Void] = []
     private var virtualMicWatch: (id: AudioObjectID, remove: () -> Void)?
     private var micWatch: (id: AudioObjectID, remove: () -> Void)?
@@ -85,7 +86,7 @@ final class Engine: ObservableObject {
                 self.virtualMicWatch = nil
                 self.micWatch = nil
                 self.outputWatch = nil
-                self.serverRestarted = true
+                self.generation += 1
                 self.schedule(force: true)
             })
             self.evaluate()
@@ -200,6 +201,7 @@ final class Engine: ObservableObject {
         description.name = "SilentCat Reference"
         description.isPrivate = true
         description.muteBehavior = .unmuted
+        builtGeneration = generation
         guard AudioHardwareCreateProcessTap(description, &tap) == noErr else { return .failed }
 
         // マイクの時計を主にし、参照は drift 補正でそろえる。出力のサブデバイスは持たない
@@ -257,12 +259,13 @@ final class Engine: ObservableObject {
         if let renderProc { AudioDeviceDestroyIOProcID(bridge, renderProc) }
         captureProc = nil
         renderProc = nil
-        // coreaudiod の再起動のあとは、古い番号がほかのデバイスに振り直されていることがあるので、番号で壊さない
-        if aggregate != kAudioObjectUnknown, !serverRestarted { AudioHardwareDestroyAggregateDevice(aggregate) }
+        // coreaudiod の再起動より前に作ったものは、番号がほかのデバイスに振り直されていることがあるので、番号で壊さない。
+        // 再起動のあとで作ったものは、通知が遅れて届いても壊す
+        let mine = builtGeneration == generation
+        if aggregate != kAudioObjectUnknown, mine { AudioHardwareDestroyAggregateDevice(aggregate) }
         aggregate = AudioObjectID(kAudioObjectUnknown)
-        if tap != kAudioObjectUnknown, !serverRestarted { AudioHardwareDestroyProcessTap(tap) }
+        if tap != kAudioObjectUnknown, mine { AudioHardwareDestroyProcessTap(tap) }
         tap = AudioObjectID(kAudioObjectUnknown)
-        serverRestarted = false
         if let dsp { sc_dsp_destroy(dsp) }
         dsp = nil
     }

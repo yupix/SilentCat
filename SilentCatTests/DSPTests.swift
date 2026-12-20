@@ -30,10 +30,10 @@ final class DSPTests: XCTestCase {
     }
 
     /// スピーカーからマイクまで: 30 ms の遅れと、80 ms ほど続く短い残響
-    static func echo(of x: [Float]) -> [Float] {
-        var rng = RNG(state: 7)
+    static func echo(of x: [Float], seed: UInt64 = 7) -> [Float] {
+        var rng = RNG(state: seed)
         var taps: [(Int, Float)] = [(0, 1), (40, 0.5), (130, -0.3)]
-        for k in 1...24 { taps.append((k * 157, rng.next() * 0.4 * exp(-Float(k) / 8))) }
+        for k in 1...24 { taps.append((k * 157 + Int(seed), rng.next() * 0.4 * exp(-Float(k) / 8))) }
         let delay = 30 * fs / 1000
         var y = [Float](repeating: 0, count: x.count)
         for (lag, gain) in taps {
@@ -82,8 +82,19 @@ final class DSPTests: XCTestCase {
         return 20 * log10(best / energy + 1e-12)
     }
 
-    /// 収音側と出力側を chunk フレームずつ交互に呼び、出力をつなげて返す
-    func run(mic: [Float], ref: [Float], ns: Bool, bypass: Bool = false, chunk: Int = 480) -> [Float] {
+    /// 声のある 100 ms の窓ごとに、out の中の solo（声だけを同じ処理に通した出力）の成分の大きさ（dB）を返す。
+    /// 平均では見えない「短い間だけ声がほぼ消える」を数えるため
+    static func windowLevels(of solo: [Float], in out: [Float], _ from: Double, _ to: Double) -> [Double] {
+        let w = fs / 10
+        return stride(from: Int(from * Double(fs)), to: Int(to * Double(fs)) - w, by: w).compactMap { t in
+            var energy = 0.0, c = 0.0
+            for i in t..<(t + w) { energy += Double(solo[i]) * Double(solo[i]); c += Double(out[i]) * Double(solo[i]) }
+            return dB(energy / Double(w)) < -45 ? nil : max(-40, 20 * log10(abs(c / energy) + 1e-9))
+        }.sorted()
+    }
+
+    /// 収音側と出力側を chunk フレームずつ交互に呼び、出力をつなげて返す。ref は refChannels チャンネルのインターリーブ
+    func run(mic: [Float], ref: [Float], ns: Bool, bypass: Bool = false, chunk: Int = 480, refChannels: Int = 1) -> [Float] {
         let dsp = sc_dsp_create(Int32(Self.fs), ns ? 1 : 0)
         XCTAssertNotNil(dsp)
         defer { sc_dsp_destroy(dsp) }
@@ -91,7 +102,7 @@ final class DSPTests: XCTestCase {
         for at in stride(from: 0, to: out.count, by: chunk) {
             mic.withUnsafeBufferPointer { m in
                 ref.withUnsafeBufferPointer { r in
-                    sc_dsp_capture(dsp, m.baseAddress! + at, 1, r.baseAddress! + at, 1, Int32(chunk), bypass ? 1 : 0)
+                    sc_dsp_capture(dsp, m.baseAddress! + at, 1, r.baseAddress! + at * refChannels, Int32(refChannels), Int32(chunk), bypass ? 1 : 0)
                 }
             }
             out.withUnsafeMutableBufferPointer { o in _ = sc_dsp_render(dsp, o.baseAddress! + at, 1, Int32(chunk)) }
@@ -102,6 +113,22 @@ final class DSPTests: XCTestCase {
     static let reference = scaled(music(seconds: 10), dBFS: -20, 2, 8)
     static let echoOnly = scaled(echo(of: reference), dBFS: -16, 2, 8)
     static let speech = scaled(voice(seconds: 10, start: 5), dBFS: -26, 5, 10)
+
+    // ステレオの音楽: 左右で中身が違い、左右のスピーカーからマイクまでの道も違う（右は少し遠い）
+    static let side = scaled(Array(music(seconds: 10).reversed()), dBFS: -26, 2, 8)
+    static let left = zip(reference, side).map { $0 + $1 }
+    static let right = zip(reference, side).map { $0 - $1 }
+    static let stereoReference = zip(left, right).flatMap { [$0, $1] }
+    static let stereoEcho = scaled(zip(echo(of: left), echo(of: right, seed: 11)).map { $0 + 0.7 * $1 }, dBFS: -16, 2, 8)
+
+    /// 左右で違う音楽が消える。参照を左右の平均の 1 本にすると、左右の差の成分が引けずに落ちる。
+    /// 実測: 左右別々で 29.2 dB、平均の 1 本で 18.1 dB。
+    func testStereoMusicIsRemoved() {
+        let out = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: false, refChannels: 2)
+        let reduction = Self.dB(Self.power(Self.stereoEcho, 5, 10)) - Self.dB(Self.power(out, 5, 10))
+        print("stereo echo reduction: \(reduction) dB")
+        XCTAssertGreaterThan(reduction, 24)
+    }
 
     func checkEchoRemoved(ns: Bool) {
         let out = run(mic: Self.echoOnly, ref: Self.reference, ns: ns)
@@ -123,16 +150,22 @@ final class DSPTests: XCTestCase {
     func testBypassPassesMicThrough() { checkBypass(ns: false) }
     func testBypassPassesMicThroughWithNoiseSuppression() { checkBypass(ns: true) }
 
-    /// 音楽が声より 10 dB 大きいダブルトークで、声が残る。
+    /// ステレオの音楽が声より 10 dB 大きいダブルトークで、声が残る。平均ではなく 100 ms の窓ごとに見る
+    /// （実機では、平均は残っていても、帯域ごと・短い間だけ声がほぼ消えた）。
     /// 比べる相手は、声だけを同じ処理に通した出力（処理そのものの位相のずれを数えないため）。
-    /// 実測: 調整値で -4.5 dB、AEC3 の既定値で -36.1 dB（しきい値は 3 dB 以上の余裕）。
+    /// 実測（中央値 / 下位 10% / -12 dB 未満の窓の割合）: 今の調整値 -1.1 dB / -11.2 dB / 3%、前の調整値（しきい値が半分・ERLE の上限が既定）-5.2 dB / -23.1 dB / 21%、
+    /// AEC3 の既定値 -36.5 dB / -39.8 dB / 100%。しきい値は実測から 3 dB 以上の余裕。
     func testVoiceSurvivesDoubleTalk() {
         let silence = [Float](repeating: 0, count: Self.speech.count)
         let solo = run(mic: Self.speech, ref: silence, ns: false)
-        let out = run(mic: zip(Self.echoOnly, Self.speech).map { $0 + $1 }, ref: Self.reference, ns: false)
-        let level = Self.level(of: solo, in: out, 6, 10)
-        print("double-talk voice level: \(level) dB")
-        XCTAssertGreaterThan(level, -8)
+        let mic = zip(Self.stereoEcho, Self.speech).map { $0 + $1 }
+        let levels = Self.windowLevels(of: solo, in: run(mic: mic, ref: Self.stereoReference, ns: false, refChannels: 2), 6, 10)
+        let median = levels[levels.count / 2], low = levels[levels.count / 10]
+        let lost = Double(levels.filter { $0 < -12 }.count) / Double(levels.count)
+        print("double-talk voice: median \(median) dB, p10 \(low) dB, lost \(lost), windows \(levels.count)")
+        XCTAssertGreaterThan(median, -4)
+        XCTAssertGreaterThan(low, -16)
+        XCTAssertLessThan(lost, 0.12)
     }
 
     func testRingBounds() {
