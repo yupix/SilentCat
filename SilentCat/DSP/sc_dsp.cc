@@ -101,13 +101,20 @@ struct Aec {
     // 狭い参照（通話相手の声・純音・低域だけ）が続くと、鳴っている周波数の係数は、その音で決まる向き以外を忘れていく
     // （拘束を通して隣の周波数も崩れる）。広い帯域の音が戻ったとき、覚えた応答のほうがよく引けるなら、そちらに戻す
     std::vector<float> Mr[2], Mi[2];
-    int narrow = 0, wideRun = 0; // 広い帯域で鳴っていない回・鳴っている回が続いた数
-    int trial = 0;               // 覚えた応答と今の係数を比べている残りの回数
+    //   narrow   広い帯域で鳴っていない回が続いた数（kNarrow で止まる）。止まるまで行くと「今の係数は疑わしい」（doubt）
+    //   wideRun  広い帯域で鳴っている回が続いた数（2 * kTrial で止まる）。doubt の間に 1 になると比較を始め、
+    //            kTrial で narrow を 0 に戻す（doubt が終わる）。2 * kTrial で、覚えた応答が今の係数を追い始める
+    //   trial    比較の残りの回数。参照が鳴っている回ごとに減り、0 になる回に採るほうを決める。広い音が途切れても続ける
+    //            （狭い音の上で終われば doubt のまま残り、次に広い音が来たときにまた比べる）
+    //   mtrained 覚えた応答が追った回数。kMinTrained に届くまでは、覚えた応答を使わない
+    // 保存するのは、doubt の間は覚えた応答、それ以外は今の係数。広い音が kTrial 回続けば、採るほうを決める回と同じ回で切り替わる
+    int narrow = 0, wideRun = 0, trial = 0;
+    long mtrained = 0;
+    double tm = 0, tw = 0;         // 比較の間の、覚えた応答・今の係数それぞれの誤差のパワーの合計
+    static constexpr int kNarrow = 2 * 48000 / B, kTrial = 47; // 2 秒、0.25 秒
+    bool doubt() const { return narrow >= kNarrow && mtrained >= kMinTrained; }
     double gc = 0, gy = 0, gd = 0; // 読んでからの、エコーの推定とマイクの積・それぞれのパワーの合計
     bool rescaled = true;          // 大きさを合わせ直した（読むまでは、合わせない）
-    double tm = 0, tw = 0;       // 同、それぞれの誤差のパワーの合計
-    long mtrained = 0;           // 覚えた応答が追った回数
-    static constexpr int kNarrow = 2 * 48000 / B, kTrial = 47; // 2 秒、0.25 秒
     std::vector<float> bh, Xh[2]; // 窓を掛けた参照のパワー（X と同じ輪）。どの周波数が鳴っているかを見るだけに使う
     int head = 0, cons = 0;
     std::vector<float> Yr, Yi, Er, Ei, psi, tmp, tmp2, sxx;
@@ -160,9 +167,8 @@ struct Aec {
     // 学習が足りない・発散の見張りが働いた直後・中身が有限でないときは書かない（前の良い保存を上書きしないように）
     bool save(char *o) const {
         if (trained < kMinTrained || !adapted) return false;
-        // 狭い参照のまま終わったとき（通話相手の声だけが続いた後など）は、崩れた今の係数ではなく、覚えた応答を書く
-        const bool memory = wideRun == 0 && narrow >= kNarrow && mtrained >= kMinTrained;
-        const std::vector<float> *wr = memory ? Mr : Wr, *wi = memory ? Mi : Wi;
+        // 狭い参照が続いた後（通話相手の声だけが続いた後など）は、音楽が戻って比べ終わるまで、崩れた今の係数ではなく覚えた応答を書く
+        const std::vector<float> *wr = doubt() ? Mr : Wr, *wi = doubt() ? Mi : Wi;
         for (int c = 0; c < 2; c++) if (!sane(wr[c].data(), wr[c].size()) || !sane(wi[c].data(), wi[c].size())) return false;
         int h[3] = {kStateVersion, P, K};
         memcpy(o, h, sizeof h); o += sizeof h;
@@ -265,14 +271,16 @@ struct Aec {
         }
         // 広い帯域の音が戻ったら、覚えた応答と今の係数を 0.25 秒比べる
         if (refActive && wide >= K / 2) {
-            if (wideRun++ == 0 && narrow >= kNarrow && mtrained >= kMinTrained && trial == 0) { trial = kTrial; tm = tw = 0; }
+            if (wideRun == 0 && doubt() && trial == 0) { trial = kTrial; tm = tw = 0; }
+            if (wideRun < 2 * kTrial) wideRun++;
             if (wideRun >= kTrial) narrow = 0;
         } else {
             wideRun = 0;
             if (narrow < kNarrow) narrow++;
         }
+        const bool comparing = trial > 0 && refActive;
         double em = 0;
-        if (trial > 0 && refActive) {
+        if (comparing) {
             estimate(Mr, Mi);
             for (int i = 0; i < B; i++) { const double v = mic[i] - tmp[B + i]; em += v * v; }
         }
@@ -286,7 +294,7 @@ struct Aec {
         memcpy(yk, y, sizeof yk);
         // 発散の見張り: 誤差がマイクより大きい状態が続いたら捨ててやり直す
         see = 0.98 * see + 0.02 * ee; sdd = 0.98 * sdd + 0.02 * dd;
-        if (trial > 0 && refActive) {
+        if (comparing) {
             tm += em; tw += ee;
             if (--trial == 0 && tm < 0.8 * tw) { // 覚えた応答のほうが 1 dB 以上よく引ける（手元の声が重なると両方に同じだけ乗り、差が縮んで戻さない側に倒れる）
                 for (int c = 0; c < 2; c++) { memcpy(Wr[c].data(), Mr[c].data(), sizeof(float) * Wr[c].size()); memcpy(Wi[c].data(), Mi[c].data(), sizeof(float) * Wi[c].size()); }
@@ -327,7 +335,6 @@ struct Aec {
             trained = 0; probe = 0; mtrained = 0; trial = 0;
             memcpy(e, mic, sizeof e); memset(yk, 0, sizeof yk);
         } else if (live[0] || live[1]) {
-            if (refActive && wide >= K / 8) { trained++; adapted = true; }
             // 参照が鳴っている所（左右・周波数ごと）だけを更新する。鳴っていない所は、係数も誤差分散もそのまま保つ。
             // 理由: 観測が無いまま予測（係数を a 倍にして忘れ、誤差分散を増やす）だけを続けると、係数が 1 秒に 0.33 dB ずつ消える。
             // ごく小さい参照で更新を続けると、声と雑音に合わせて係数が動く。誤差分散を増やしておくと、再開の最初の音で係数が大きく動く
@@ -360,7 +367,7 @@ struct Aec {
             }
             const float a2 = p.a * p.a, qn = (1 - a2) * p.q;
             // 覚えた応答は、広い帯域で 0.5 秒続いてから、鳴っている所だけ追う。16 回に 1 回（毎回やると処理時間が 8 割増える）
-            if (wideRun >= 2 * kTrial && trial == 0) {
+            if (wideRun == 2 * kTrial && trial == 0) {
                 mtrained++;
                 if (mtrained % 16 == 0) {
                     const float mb = 16 * B / (2.0f * 48000);

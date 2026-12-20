@@ -96,7 +96,8 @@ final class DSPTests: XCTestCase {
     /// 収音側と出力側を chunk フレームずつ交互に呼び、出力をつなげて返す。ref は refChannels チャンネルのインターリーブ
     /// before は作った直後、after は壊す直前に呼ぶ（覚えたフィルターの読み込みと書き出し）
     func run(mic: [Float], ref: [Float], ns: Bool, bypass: Bool = false, chunk: Int = 480, refChannels: Int = 1,
-             before: (OpaquePointer?) -> Void = { _ in }, after: (OpaquePointer?) -> Void = { _ in }) -> [Float] {
+             before: (OpaquePointer?) -> Void = { _ in }, after: (OpaquePointer?) -> Void = { _ in },
+             each: (OpaquePointer?, Int) -> Void = { _, _ in }) -> [Float] { // each: 塊ごとに、そこまでに流したフレーム数
         let dsp = sc_dsp_create(Int32(Self.fs), ns ? 1 : 0)
         XCTAssertNotNil(dsp)
         before(dsp)
@@ -109,6 +110,7 @@ final class DSPTests: XCTestCase {
                 }
             }
             out.withUnsafeMutableBufferPointer { o in _ = sc_dsp_render(dsp, o.baseAddress! + at, 1, Int32(chunk)) }
+            each(dsp, at + chunk)
         }
         return out + [Float](repeating: 0, count: Self.fs) // 遅れを探すぶんの余白
     }
@@ -335,7 +337,11 @@ final class DSPTests: XCTestCase {
         let straight = at(straightMic, run(mic: straightMic, ref: ref2 + Self.stereoReference, ns: true, refChannels: 2), 21.2, 23)
         _ = run(mic: music2, ref: ref2, ns: true, refChannels: 2, after: { before = Self.exported($0) })
         let mic = music2 + talk + Self.stereoEcho
-        let resumed = at(mic, run(mic: mic, ref: ref2 + far + Self.stereoReference, ns: true, refChannels: 2), 81.2, 83)
+        // 音楽が戻った直後（1 塊後）、比べ終わる直前（0.2 秒後）、比べ終わった後（0.5 秒後）に保存したもの
+        var around: [[UInt8]] = []
+        let resumed = at(mic, run(mic: mic, ref: ref2 + far + Self.stereoReference, ns: true, refChannels: 2, each: { dsp, frames in
+            if [80 * Self.fs + 480, 80 * Self.fs + 9600, 80 * Self.fs + 24000].contains(frames) { around.append(Self.exported(dsp)) }
+        }), 81.2, 83)
         _ = run(mic: music2 + talk, ref: ref2 + far, ns: true, refChannels: 2, after: { after = Self.exported($0) })
         XCTAssertEqual(after.count, before.count)
 
@@ -347,6 +353,10 @@ final class DSPTests: XCTestCase {
         print("narrow reference: straight \(straight) dB, resumed \(resumed) dB, reloaded \(warmBefore) -> \(warmAfter) dB")
         XCTAssertGreaterThan(resumed, straight - 4)
         XCTAssertGreaterThan(warmAfter, warmBefore - 3)
+        let warmAround = around.map { warm($0) }
+        print("saved 1 chunk / 0.2 s / 0.5 s after the music came back, reloaded: \(warmAround) dB")
+        XCTAssertEqual(warmAround.count, 3)
+        for w in warmAround { XCTAssertGreaterThan(w, warmBefore - 3) }
 
         // 左だけで覚えた保存: 右は覚えていないので、初回と同じ速さで覚える（左の大きさを基準に右を「覚えた」と扱うと遅い）
         var leftOnly: [UInt8] = []
@@ -365,6 +375,26 @@ final class DSPTests: XCTestCase {
         print("left-only save: cold \(coldLater) dB, loaded \(leftLater) dB; volume -18 dB: cold \(coldQuiet) dB, loaded \(warmQuiet) dB")
         XCTAssertGreaterThan(leftLater, coldLater - 1)
         XCTAssertGreaterThan(warmQuiet, coldQuiet + 6)
+    }
+
+    /// 保存できるのは、広い帯域の音で合計 10 秒以上覚えてから（9 秒では書かない）。読んだフィルターを捨てた後も、そこから数え直す
+    func testSaveNeedsTenSeconds() {
+        let music = Self.stereoEcho + Self.stereoEcho, ref = Self.stereoReference + Self.stereoReference
+        func saved(_ seconds: Double, mic: [Float] = music, state: [UInt8] = []) -> [UInt8] {
+            var out: [UInt8] = []
+            let n = Int(seconds * Double(Self.fs))
+            _ = run(mic: Array(mic.prefix(n)), ref: Array(ref.prefix(2 * n)), ns: true, refChannels: 2,
+                    before: { if !state.isEmpty { XCTAssertEqual(sc_dsp_state_import($0, state, Int32(state.count)), 1) } },
+                    after: { out = Self.exported($0) })
+            return out
+        }
+        XCTAssertTrue(saved(9).isEmpty)
+        let state = saved(11)
+        XCTAssertFalse(state.isEmpty)
+        // エコーが 20 ms 早く届く（置き場所が変わった）: 読んだフィルターは 1 秒以内に捨てられ、そこから 10 秒
+        let moved = Array(music.dropFirst(960)) + [Float](repeating: 0, count: 960)
+        XCTAssertTrue(saved(9.5, mic: moved, state: state).isEmpty)
+        XCTAssertFalse(saved(12.5, mic: moved, state: state).isEmpty)
     }
 
     /// 参照の遅れが変わった後（参照の取り方や出力の経路が変わった）の古いフィルターは、捨てて初回の状態から始める。
