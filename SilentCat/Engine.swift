@@ -256,7 +256,7 @@ final class Engine: ObservableObject {
                            ref.assumingMemoryBound(to: Float.self), Int32(r.mNumberChannels), Int32(frames), sc_flag_load(bypass))
         }
         guard status == noErr else { return .failed }
-        // 隠しデバイスへ書く間隔を 512 フレームに決める（1024 だと、10 ms ごとに積む処理後の音が足りない回が出て、無音が挟まる）
+        // 隠しデバイスへ書く間隔を 512 フレームに決める（1024 だと、リングにためる 20 ms では足りない回が出て、無音が挟まる）
         var size: UInt32 = 512
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
