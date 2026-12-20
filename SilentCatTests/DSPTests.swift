@@ -258,6 +258,32 @@ final class DSPTests: XCTestCase {
         }
     }
 
+    /// ファイルへの保存: 学習したものだけ書き、読める。大きさの違うファイルは使わない。UID に区切り文字があっても置き場所の外へ出ない
+    func testFilterStore() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("silentcat-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = FilterStore.url(output: "../../etc/passwd", mic: "a/b:c", in: dir)
+        XCTAssertEqual(url.deletingLastPathComponent().path, dir.path)
+        XCTAssertNotEqual(url, FilterStore.url(output: "other", mic: "a/b:c", in: dir))
+
+        let fresh = sc_dsp_create(48000, 1)
+        defer { sc_dsp_destroy(fresh) }
+        XCTAssertFalse(FilterStore.save(fresh, to: url)) // 何も覚えていないので書かない
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(FilterStore.load(fresh, from: url))
+
+        var saved = false
+        _ = run(mic: Self.stereoEcho + Self.stereoEcho, ref: Self.stereoReference + Self.stereoReference, ns: true, refChannels: 2,
+                after: { saved = FilterStore.save($0, to: url) })
+        XCTAssertTrue(saved)
+        XCTAssertEqual(try Data(contentsOf: url).count, Int(sc_dsp_state_size(fresh)))
+        XCTAssertTrue(FilterStore.load(fresh, from: url))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path).count, 1) // 書きかけのファイルが残っていない
+
+        try Data(contentsOf: url).dropLast().write(to: url) // 途中で切れたファイル
+        XCTAssertFalse(FilterStore.load(fresh, from: url))
+    }
+
     /// スピーカーの音量を途中で +12 dB にしても（参照は変わらず、エコーだけ 4 倍）、5 秒後には消えている。
     /// 実測 34.5 dB。
     func testVolumeStepRecovers() {

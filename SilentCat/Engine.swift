@@ -61,6 +61,8 @@ final class Engine: ObservableObject {
     private var micWatch: (id: AudioObjectID, remove: () -> Void)?
     private var outputWatch: (id: AudioObjectID, remove: () -> Void)?
     private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var filterURL: URL? // 覚えたフィルターの置き場所（スピーカーとマイクの組ごと）
 
     private var dsp: OpaquePointer?
     private var tap = AudioObjectID(kAudioObjectUnknown)
@@ -94,12 +96,22 @@ final class Engine: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
         ) { [weak self] _ in self?.refresh() }
+        // スリープの前に止めて、覚えたフィルターを書く（復帰の通知で作り直す）
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.control.sync {
+                self?.teardown()
+                self?.last = nil
+            }
+        }
         // 初回はここで確認画面が出る。答えが出たら作り直す
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in self?.refresh() }
     }
 
     func shutdown() {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         control.sync {
             pending?.cancel()
             retry?.cancel()
@@ -226,6 +238,9 @@ final class Engine: ObservableObject {
 
         guard let dsp = sc_dsp_create(Int32(Self.rate), want.ns ? 1 : 0) else { return .failed }
         self.dsp = dsp
+        // 覚えたフィルターを読む（IO を始める前）。書くのは teardown
+        filterURL = FilterStore.directory.map { FilterStore.url(output: outputUID, mic: micUID, in: $0) }
+        if let filterURL { FilterStore.load(dsp, from: filterURL) }
         self.bridge = bridge
         let bypass = self.bypass
 
@@ -277,7 +292,10 @@ final class Engine: ObservableObject {
             AudioHardwareDestroyProcessTap(tap)
         }
         tap = AudioObjectID(kAudioObjectUnknown)
-        if let dsp { sc_dsp_destroy(dsp) }
+        if let dsp {
+            if let filterURL { FilterStore.save(dsp, to: filterURL) } // IO は止まっている
+            sc_dsp_destroy(dsp)
+        }
         dsp = nil
     }
 }
