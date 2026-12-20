@@ -44,6 +44,7 @@ enum HAL {
     }
 
     static func uid(_ device: AudioObjectID) -> String? { string(device, kAudioDevicePropertyDeviceUID) }
+    static func tapUID(_ tap: AudioObjectID) -> String? { string(tap, kAudioTapPropertyUID) }
     static func sampleRate(_ device: AudioObjectID) -> Double? { value(device, kAudioDevicePropertyNominalSampleRate, Float64(0)) }
 
     static func streamCount(_ device: AudioObjectID, input: Bool) -> Int {

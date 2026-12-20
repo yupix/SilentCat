@@ -43,17 +43,9 @@ webrtc::EchoCanceller3Config TunedConfig() {
     return c;
 }
 
-// オフラインの調整の道具は、ここを差し替えて同じ処理を別の値で回す。製品では TunedConfig()
-#ifndef SC_AEC3_CONFIG
-#define SC_AEC3_CONFIG TunedConfig()
-#endif
-#ifndef SC_REF_MONO
-#define SC_REF_MONO false
-#endif
-
 struct TunedAec3 : webrtc::EchoControlFactory {
     std::unique_ptr<webrtc::EchoControl> Create(int rate, int render_channels, int capture_channels) override {
-        return std::make_unique<webrtc::EchoCanceller3>(SC_AEC3_CONFIG, std::nullopt, rate, render_channels,
+        return std::make_unique<webrtc::EchoCanceller3>(TunedConfig(), std::nullopt, rate, render_channels,
                                                         capture_channels);
     }
 };
@@ -130,7 +122,6 @@ void sc_dsp_capture(sc_dsp *dsp, const float *mic, int mic_channels, const float
         dsp->mic[dsp->fill] = mic[i * mic_channels];
         dsp->ref[0][dsp->fill] = ref_channels > 0 ? ref[i * ref_channels] : 0;
         dsp->ref[1][dsp->fill] = ref_channels > 1 ? ref[i * ref_channels + 1] : dsp->ref[0][dsp->fill];
-        if (SC_REF_MONO) dsp->ref[0][dsp->fill] = dsp->ref[1][dsp->fill] = 0.5f * (dsp->ref[0][dsp->fill] + dsp->ref[1][dsp->fill]);
         if (++dsp->fill == dsp->frame) {
             dsp->fill = 0;
             dsp->process(bypass != 0);

@@ -53,8 +53,9 @@ final class Engine: ObservableObject {
     private var pending: DispatchWorkItem?
     private var forceNext = false
     private var retry: DispatchWorkItem?
-    private var generation = 0      // coreaudiod が再起動した回数
-    private var builtGeneration = 0 // tap と集約デバイスを作ったときの generation
+    // 自分が作った集約デバイスと tap の UID。壊す前に、番号がまだ自分のものかを確かめるのに使う
+    private var aggregateUID: String?
+    private var tapUID: String?
     private var watches: [() -> Void] = []
     private var virtualMicWatch: (id: AudioObjectID, remove: () -> Void)?
     private var micWatch: (id: AudioObjectID, remove: () -> Void)?
@@ -86,7 +87,6 @@ final class Engine: ObservableObject {
                 self.virtualMicWatch = nil
                 self.micWatch = nil
                 self.outputWatch = nil
-                self.generation += 1
                 self.schedule(force: true)
             })
             self.evaluate()
@@ -201,13 +201,15 @@ final class Engine: ObservableObject {
         description.name = "SilentCat Reference"
         description.isPrivate = true
         description.muteBehavior = .unmuted
-        builtGeneration = generation
+        tapUID = description.uuid.uuidString
         guard AudioHardwareCreateProcessTap(description, &tap) == noErr else { return .failed }
 
         // マイクの時計を主にし、参照は drift 補正でそろえる。出力のサブデバイスは持たない
+        let uid = "app.silentcat.capture." + UUID().uuidString
+        aggregateUID = uid
         let settings: [String: Any] = [
             kAudioAggregateDeviceNameKey: "SilentCat Capture",
-            kAudioAggregateDeviceUIDKey: "app.silentcat.capture." + UUID().uuidString,
+            kAudioAggregateDeviceUIDKey: uid,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceMainSubDeviceKey: micUID,
@@ -264,12 +266,16 @@ final class Engine: ObservableObject {
         if let renderProc { AudioDeviceDestroyIOProcID(bridge, renderProc) }
         captureProc = nil
         renderProc = nil
-        // coreaudiod の再起動より前に作ったものは、番号がほかのデバイスに振り直されていることがあるので、番号で壊さない。
-        // 再起動のあとで作ったものは、通知が遅れて届いても壊す
-        let mine = builtGeneration == generation
-        if aggregate != kAudioObjectUnknown, mine { AudioHardwareDestroyAggregateDevice(aggregate) }
+        // 番号で壊す前に、その番号がまだ自分の作ったものかを HAL に聞く。coreaudiod の再起動より前の番号は、
+        // 無効か、ほかのデバイスに振り直されているので UID が合わない。再起動の通知が作り直しの前後どちらに届いても同じ
+        if aggregate != kAudioObjectUnknown, let aggregateUID, HAL.uid(aggregate) == aggregateUID {
+            AudioHardwareDestroyAggregateDevice(aggregate)
+        }
         aggregate = AudioObjectID(kAudioObjectUnknown)
-        if tap != kAudioObjectUnknown, mine { AudioHardwareDestroyProcessTap(tap) }
+        // tap の UID は大文字・小文字の書き方が決まっていないので、区別せずに比べる
+        if tap != kAudioObjectUnknown, let tapUID, HAL.tapUID(tap)?.caseInsensitiveCompare(tapUID) == .orderedSame {
+            AudioHardwareDestroyProcessTap(tap)
+        }
         tap = AudioObjectID(kAudioObjectUnknown)
         if let dsp { sc_dsp_destroy(dsp) }
         dsp = nil
