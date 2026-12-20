@@ -29,12 +29,12 @@ final class DSPTests: XCTestCase {
         }
     }
 
-    /// スピーカーからマイクまで: 30 ms の遅れと、80 ms ほど続く短い残響
+    /// スピーカーからマイクまで: 45 ms の遅れ（実機の内蔵スピーカーと内蔵マイクで測った値）と、80 ms ほど続く短い残響
     static func echo(of x: [Float], seed: UInt64 = 7) -> [Float] {
         var rng = RNG(state: seed)
         var taps: [(Int, Float)] = [(0, 1), (40, 0.5), (130, -0.3)]
         for k in 1...24 { taps.append((k * 157 + Int(seed), rng.next() * 0.4 * exp(-Float(k) / 8))) }
-        let delay = 30 * fs / 1000
+        let delay = 45 * fs / 1000
         var y = [Float](repeating: 0, count: x.count)
         for (lag, gain) in taps {
             let d = delay + lag
@@ -115,14 +115,15 @@ final class DSPTests: XCTestCase {
     static let speech = scaled(voice(seconds: 10, start: 5), dBFS: -26, 5, 10)
 
     // ステレオの音楽: 左右で中身が違い、左右のスピーカーからマイクまでの道も違う（右は少し遠い）
-    static let side = scaled(Array(music(seconds: 10).reversed()), dBFS: -26, 2, 8)
+    // 左右の差は和より 2 dB 小さいだけ（実機で流した音楽で測った値）
+    static let side = scaled(Array(music(seconds: 10).reversed()), dBFS: -22, 2, 8)
     static let left = zip(reference, side).map { $0 + $1 }
     static let right = zip(reference, side).map { $0 - $1 }
     static let stereoReference = zip(left, right).flatMap { [$0, $1] }
     static let stereoEcho = scaled(zip(echo(of: left), echo(of: right, seed: 11)).map { $0 + 0.7 * $1 }, dBFS: -16, 2, 8)
 
     /// 左右で違う音楽が消える。参照を左右の平均の 1 本にすると、左右の差の成分が引けずに落ちる。
-    /// 実測: 左右別々で 29.2 dB、平均の 1 本で 18.1 dB。
+    /// 実測: 左右別々で 28.1 dB、平均の 1 本で 11.5 dB。
     func testStereoMusicIsRemoved() {
         let out = run(mic: Self.stereoEcho, ref: Self.stereoReference, ns: false, refChannels: 2)
         let reduction = Self.dB(Self.power(Self.stereoEcho, 5, 10)) - Self.dB(Self.power(out, 5, 10))
@@ -153,18 +154,26 @@ final class DSPTests: XCTestCase {
     /// ステレオの音楽が声より 10 dB 大きいダブルトークで、声が残る。平均ではなく 100 ms の窓ごとに見る
     /// （実機では、平均は残っていても、帯域ごと・短い間だけ声がほぼ消えた）。
     /// 比べる相手は、声だけを同じ処理に通した出力（処理そのものの位相のずれを数えないため）。
-    /// 実測（中央値 / 下位 10% / -12 dB 未満の窓の割合）: 今の調整値 -1.1 dB / -11.2 dB / 3%、前の調整値（しきい値が半分・ERLE の上限が既定）-5.2 dB / -23.1 dB / 21%、
-    /// AEC3 の既定値 -36.5 dB / -39.8 dB / 100%。しきい値は実測から 3 dB 以上の余裕。
+    /// 実測（全体の下位 10% / 高域の下位 10%）: 今の調整値 -5.9 / -4.0 dB、実機で声の高域が消えた組み合わせ
+    /// （短いフィルターで、高域のしきい値と響きの見積もりが前のまま）-10.0 / -8.0 dB、長いフィルターの前の値 -8.4 / -7.2 dB、
+    /// AEC3 の既定値は全体で -36 dB。しきい値は今の値から約 2 dB の余裕（処理は決定的なので、値は毎回同じ）。
     func testVoiceSurvivesDoubleTalk() {
         let silence = [Float](repeating: 0, count: Self.speech.count)
         let solo = run(mic: Self.speech, ref: silence, ns: false)
         let mic = zip(Self.stereoEcho, Self.speech).map { $0 + $1 }
-        let levels = Self.windowLevels(of: solo, in: run(mic: mic, ref: Self.stereoReference, ns: false, refChannels: 2), 6, 10)
+        let processed = run(mic: mic, ref: Self.stereoReference, ns: false, refChannels: 2)
+        let levels = Self.windowLevels(of: solo, in: processed, 6, 10)
         let median = levels[levels.count / 2], low = levels[levels.count / 10]
         let lost = Double(levels.filter { $0 < -12 }.count) / Double(levels.count)
         print("double-talk voice: median \(median) dB, p10 \(low) dB, lost \(lost), windows \(levels.count)")
+        // 高域（差分で低域を落とす）。全体では低域が勝つので、声の高域だけ消える失敗（実機で起きた）はここで見る
+        func high(_ x: [Float]) -> [Float] { zip(x.dropFirst(), x).map { 16 * ($0 - $1) } + [0] } // 16 倍: 窓を選ぶしきい値に届かせる
+        let highLevels = Self.windowLevels(of: high(solo), in: high(processed), 6, 10)
+        let highLow = highLevels[highLevels.count / 10]
+        print("double-talk voice high band: median \(highLevels[highLevels.count / 2]) dB, p10 \(highLow) dB")
+        XCTAssertGreaterThan(highLow, -6)
         XCTAssertGreaterThan(median, -4)
-        XCTAssertGreaterThan(low, -16)
+        XCTAssertGreaterThan(low, -8)
         XCTAssertLessThan(lost, 0.12)
     }
 

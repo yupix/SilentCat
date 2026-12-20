@@ -19,16 +19,22 @@ namespace {
 webrtc::EchoCanceller3Config TunedConfig() {
     typedef webrtc::EchoCanceller3Config::Suppressor::MaskingThresholds Mask;
     webrtc::EchoCanceller3Config c;
-    c.filter.refined.length_blocks = 30;
-    c.filter.coarse.length_blocks = 30;
+    // 線形フィルターの長さは既定（13 ブロック）のまま。長くすると、左右別々の音楽では合うのが遅く、実機で引ける量が減った
+    // （84 秒後で 30 ブロック 10 dB、13 ブロック 15 dB）。速く合わせる側のフィルターは WebRTC のステレオ用の値
+    c.filter.coarse.length_blocks = 11;
+    c.filter.coarse.rate = 0.95f;
+    // フィルターより後ろに続く響きの見積もり。既定（0.83）だと、短いフィルターのぶんを響きと見て声の高域まで抑える
+    c.ep_strength.default_len = 0.2f;
+    c.ep_strength.nearend_len = 0.2f;
     // 線形フィルターの効き（ERLE）の見積もりの上限。既定は低域 4・高域 1.5
     c.erle.max_l = 16.0f;
     c.erle.max_h = 16.0f;
-    // 抑圧のしきい値は既定の 16 倍（大きいほど声を残し、音楽も残る）
+    // 抑圧のしきい値は、低域（lf）が既定の 16 倍、1 kHz から上（hf）が 64 倍（大きいほど声を残し、音楽も残る）。
+    // hf の既定は lf の 1/4 しかなく、16 倍では実機で声の 1.6 kHz から上が 4 割の窓で消えた
     c.suppressor.normal_tuning.mask_lf = Mask(4.8f, 6.4f, 0.3f);
-    c.suppressor.normal_tuning.mask_hf = Mask(1.12f, 1.6f, 0.3f);
+    c.suppressor.normal_tuning.mask_hf = Mask(4.48f, 6.4f, 0.3f);
     c.suppressor.nearend_tuning.mask_lf = Mask(17.44f, 17.6f, 0.3f);
-    c.suppressor.nearend_tuning.mask_hf = Mask(1.6f, 4.8f, 0.3f);
+    c.suppressor.nearend_tuning.mask_hf = Mask(6.4f, 19.2f, 0.3f);
     auto &d = c.suppressor.dominant_nearend_detection;
     d.enr_threshold = 1.0f;
     d.snr_threshold = 10.0f;

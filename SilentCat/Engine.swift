@@ -239,6 +239,11 @@ final class Engine: ObservableObject {
                            ref.assumingMemoryBound(to: Float.self), Int32(r.mNumberChannels), Int32(frames), sc_flag_load(bypass))
         }
         guard status == noErr else { return .failed }
+        // 隠しデバイスへ書く間隔を 512 フレームに決める（1024 だと、10 ms ごとに積む処理後の音が足りない回が出て、無音が挟まる）
+        var size: UInt32 = 512
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        AudioObjectSetPropertyData(bridge, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &size)
         status = AudioDeviceCreateIOProcIDWithBlock(&renderProc, bridge, nil) { _, _, _, output, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(output)
             guard buffers.count > 0, let out = buffers[0].mData, buffers[0].mNumberChannels > 0 else { return }
